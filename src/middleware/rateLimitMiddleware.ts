@@ -20,6 +20,25 @@ export const authRateLimiter = rateLimit({
 });
 
 /**
+ * Email OTP Rate Limiter
+ * Applied strictly to OTP send, resend, and verification endpoints to prevent
+ * email bombing and brute-force verification attempts.
+ * Limits: 10 requests per 15 minutes per IP
+ */
+export const otpRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_req: Request, res: Response) => {
+    res.status(429).json({
+      status: 'error',
+      message: 'Too many verification code requests from this IP. Please try again after 15 minutes.'
+    });
+  }
+});
+
+/**
  * General API Rate Limiter
  * Applied globally to /api to prevent excessive volumetric abuse
  * Limits: 600 requests per 15 minutes per IP

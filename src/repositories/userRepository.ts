@@ -67,15 +67,17 @@ export class UserRepository {
       user_uuid: row.user_uuid,
       name: row.name,
       email: row.email,
-      phone: row.phone,
+      google_id: row.google_id || null,
+      phone: row.phone || null,
       gender: row.gender || 'prefer_not_to_say',
-      password_hash: row.password_hash,
+      password_hash: row.password_hash || null,
       avatar_url: row.avatar_url || undefined,
       preferences: preferences || {
         newsletter_subscribed: Boolean(row.newsletter_subscribed),
         sms_updates: Boolean(row.sms_updates)
       },
       account_status: row.account_status,
+      auth_provider: row.auth_provider || 'local',
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
       updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at)
     };
@@ -123,6 +125,9 @@ export class UserRepository {
    * Find user by phone number (handling variations like +91 / dashes / spaces)
    */
   public static async findUserByPhone(phone: string): Promise<User | null> {
+    if (!phone || typeof phone !== 'string' || !phone.trim()) {
+      return null;
+    }
     const rawClean = phone.trim().replace(/[\s-]/g, '');
     const tenDigits = rawClean.replace(/\+/g, '').slice(-10);
 
@@ -136,6 +141,139 @@ export class UserRepository {
     }
 
     return this.mapRowToUser(rows[0]);
+  }
+
+  /**
+   * Find user by Google subject ID
+   */
+  public static async findUserByGoogleId(googleId: string): Promise<User | null> {
+    if (!googleId || typeof googleId !== 'string' || !googleId.trim()) {
+      return null;
+    }
+    const cleanGoogleId = googleId.trim();
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT * FROM users WHERE google_id = ? LIMIT 1`,
+      [cleanGoogleId]
+    );
+
+    if (rows.length === 0) {
+      return null;
+    }
+
+    return this.mapRowToUser(rows[0]);
+  }
+
+  /**
+   * Create a new Google-registered user with NULL phone and password_hash
+   */
+  public static async createGoogleUser(data: {
+    name: string;
+    email: string;
+    google_id: string;
+    avatar_url?: string;
+  }): Promise<User> {
+    const userUuid = crypto.randomUUID();
+    const cleanEmail = data.email.trim().toLowerCase();
+    const cleanName = data.name.trim() || cleanEmail.split('@')[0];
+    const cleanGoogleId = data.google_id.trim();
+    const avatarUrl = data.avatar_url || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(cleanName)}`;
+    const preferencesJson = JSON.stringify({
+      newsletter_subscribed: true,
+      sms_updates: false
+    });
+
+    try {
+      const [result] = await pool.query<ResultSetHeader>(
+        `INSERT INTO users (
+          user_uuid,
+          name,
+          email,
+          google_id,
+          phone,
+          gender,
+          password_hash,
+          avatar_url,
+          newsletter_subscribed,
+          sms_updates,
+          preferences,
+          account_status,
+          auth_provider
+        ) VALUES (?, ?, ?, ?, NULL, 'prefer_not_to_say', NULL, ?, 1, 0, ?, 'active', 'google')`,
+        [
+          userUuid,
+          cleanName,
+          cleanEmail,
+          cleanGoogleId,
+          avatarUrl,
+          preferencesJson
+        ]
+      );
+
+      const createdUser = await this.findUserById(result.insertId);
+      if (!createdUser) {
+        throw new Error('Failed to retrieve newly created Google user record from database.');
+      }
+      return createdUser;
+    } catch (err: any) {
+      // Handle concurrent race conditions on unique email or google_id
+      if (err.code === 'ER_DUP_ENTRY' || err.errno === 1062) {
+        const existingByGoogle = await this.findUserByGoogleId(cleanGoogleId);
+        if (existingByGoogle) {
+          return existingByGoogle;
+        }
+        const existingByEmail = await this.findUserByEmail(cleanEmail);
+        if (existingByEmail) {
+          return await this.linkGoogleAccount(existingByEmail.id, cleanGoogleId, data.avatar_url);
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Securely link a Google identity to an existing account.
+   * Preserves existing password_hash, phone, name, and auth_provider ('local').
+   * Prevents linking if google_id is already assigned to a different account.
+   */
+  public static async linkGoogleAccount(
+    userId: number | string,
+    googleId: string,
+    avatarUrl?: string
+  ): Promise<User> {
+    const numId = typeof userId === 'number' ? userId : Number(String(userId).replace(/\D/g, ''));
+    if (!numId || isNaN(numId) || numId <= 0) {
+      throw new Error('Invalid user ID provided for Google account linking.');
+    }
+
+    const cleanGoogleId = googleId.trim();
+
+    // Verify whether this google_id is already assigned to another account
+    const existingWithGoogleId = await this.findUserByGoogleId(cleanGoogleId);
+    if (existingWithGoogleId) {
+      const existingNumId = Number(String(existingWithGoogleId.id).replace(/\D/g, ''));
+      if (existingNumId !== numId) {
+        const err: any = new Error('This Google account is already linked to another customer account.');
+        err.statusCode = 409;
+        err.code = 'GOOGLE_ACCOUNT_CONFLICT';
+        throw err;
+      }
+      return existingWithGoogleId;
+    }
+
+    // Atomically link google_id and update avatar_url if the account currently has none
+    await pool.query(
+      `UPDATE users 
+       SET google_id = ?, 
+           avatar_url = COALESCE(avatar_url, ?)
+       WHERE id = ? AND (google_id IS NULL OR google_id = ?)`,
+      [cleanGoogleId, avatarUrl || null, numId, cleanGoogleId]
+    );
+
+    const updatedUser = await this.findUserById(numId);
+    if (!updatedUser) {
+      throw new Error('Failed to retrieve linked user record from database.');
+    }
+    return updatedUser;
   }
 
   /**
@@ -422,20 +560,32 @@ export class UserRepository {
     try {
       await connection.beginTransaction();
 
-      // Update password
+      // Atomically claim the unused, unexpired reset token first
+      const [tokenResult] = await connection.query<ResultSetHeader>(
+        `UPDATE password_reset_tokens
+         SET is_used = 1
+         WHERE id = ? AND user_id = ? AND is_used = 0 AND expires_at > NOW()`,
+        [tokenId, numId]
+      );
+
+      if (tokenResult.affectedRows !== 1) {
+        await connection.rollback();
+        return false;
+      }
+
+      // Update password only after atomic token consumption succeeds
       const [updateResult] = await connection.query<ResultSetHeader>(
         `UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [newPasswordHash, numId]
       );
 
-      // Invalidate reset token
-      const [tokenResult] = await connection.query<ResultSetHeader>(
-        `UPDATE password_reset_tokens SET is_used = 1 WHERE id = ?`,
-        [tokenId]
-      );
+      if (updateResult.affectedRows !== 1) {
+        await connection.rollback();
+        return false;
+      }
 
       await connection.commit();
-      return updateResult.affectedRows > 0 && tokenResult.affectedRows > 0;
+      return true;
     } catch (error) {
       await connection.rollback();
       throw error;

@@ -9,14 +9,15 @@ if (!fs.existsSync(AVATARS_DIR)) {
   fs.mkdirSync(AVATARS_DIR, { recursive: true });
 }
 
-// Allowed image MIME types
-const ALLOWED_MIME_TYPES = [
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-  'image/svg+xml'
-];
+// Allowed raster image MIME types & extensions (SVG disallowed to prevent stored XSS)
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif'
+};
+const ALLOWED_MIME_TYPES = Object.keys(MIME_TO_EXT);
+const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
 
 // Configure disk storage
 const storage = multer.diskStorage({
@@ -25,17 +26,22 @@ const storage = multer.diskStorage({
   },
   filename: (_req, file, cb) => {
     const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    const ext = path.extname(file.originalname).toLowerCase() || '.png';
-    cb(null, `avatar-${uniqueSuffix}${ext}`);
+    const rawExt = path.extname(file.originalname).toLowerCase();
+    const safeExt = ALLOWED_EXTENSIONS.includes(rawExt)
+      ? rawExt
+      : (MIME_TO_EXT[file.mimetype.toLowerCase()] || '.png');
+    cb(null, `avatar-${uniqueSuffix}${safeExt}`);
   }
 });
 
-// Configure file filter
+// Configure file filter requiring BOTH allowed MIME and allowed extension
 const fileFilter = (_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
-  if (ALLOWED_MIME_TYPES.includes(file.mimetype.toLowerCase())) {
+  const mime = file.mimetype.toLowerCase();
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (ALLOWED_MIME_TYPES.includes(mime) && ALLOWED_EXTENSIONS.includes(ext)) {
     cb(null, true);
   } else {
-    cb(new Error('Only image files (JPEG, PNG, WEBP, GIF, SVG) are allowed.'));
+    cb(new Error('Only raster image files (JPEG, PNG, WEBP, GIF) are allowed.'));
   }
 };
 

@@ -123,6 +123,12 @@ export class ProfileService {
       throw err;
     }
 
+    if (!user.password_hash) {
+      const err: any = new Error('This account was created with Google Sign-In and does not have a password. Please use Google Sign-In.');
+      err.statusCode = 400;
+      throw err;
+    }
+
     // Verify current password against stored hash using bcrypt
     const isCurrentValid = await bcrypt.compare(input.currentPassword, user.password_hash);
     if (!isCurrentValid) {

@@ -2,14 +2,15 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { AdminRepository } from '../repositories/adminRepository';
 import { JwtAdminPayload, AdminRole, SafeAdminUser } from '../types/admin';
-
-const ADMIN_JWT_SECRET: string = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || 'the-gifted-pencil-admin-secret-2026';
+import { getAdminJwtSecret } from '../config/security';
+import { isTokenBlocked } from '../utils/tokenBlocklist';
 
 // Extend Express Request type to include authenticated admin
 declare global {
   namespace Express {
     interface Request {
       admin?: SafeAdminUser;
+      adminToken?: string;
     }
   }
 }
@@ -44,8 +45,16 @@ export const adminAuthMiddleware = async (
     return;
   }
 
+  if (isTokenBlocked(token)) {
+    res.status(401).json({
+      status: 'error',
+      message: 'Admin session has been revoked. Please log in again.'
+    });
+    return;
+  }
+
   try {
-    const decoded = jwt.verify(token, ADMIN_JWT_SECRET) as JwtAdminPayload;
+    const decoded = jwt.verify(token, getAdminJwtSecret()) as JwtAdminPayload;
 
     // Strict validation: Reject customer tokens (type !== 'admin')
     if (!decoded || decoded.type !== 'admin' || !decoded.adminId) {
@@ -84,6 +93,7 @@ export const adminAuthMiddleware = async (
       is_active: Boolean(admin.is_active),
       last_login_at: admin.last_login_at
     };
+    req.adminToken = token;
 
     next();
   } catch (error: any) {

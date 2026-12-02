@@ -22,16 +22,22 @@ import adminInventoryRoutes from './routes/adminInventoryRoutes';
 import adminBannerRoutes from './routes/adminBannerRoutes';
 import adminSettingsRoutes from './routes/adminSettingsRoutes';
 import publicPolicyRoutes from './routes/publicPolicyRoutes';
+import reviewRoutes from './routes/reviewRoutes';
+import adminReviewRoutes from './routes/adminReviewRoutes';
 import { ProductController } from './controllers/productController';
 import helmet from 'helmet';
 import { safeRequestLogger } from './middleware/loggingMiddleware';
 import { centralizedErrorHandler } from './middleware/errorHandlerMiddleware';
 import { apiRateLimiter } from './middleware/rateLimitMiddleware';
+import { adminAuthMiddleware, requireAdminRole } from './middleware/adminAuthMiddleware';
 import path from 'path';
 
 dotenv.config();
 
 const app: Application = express();
+
+// Respect first reverse-proxy hop (X-Forwarded-For / X-Forwarded-Proto) for accurate IP rate limiting
+app.set('trust proxy', 1);
 
 // Helmet security headers (with cross-origin resource policy for frontend assets)
 app.use(
@@ -52,6 +58,7 @@ const configuredOrigins = process.env.FRONTEND_URL
 
 const defaultAllowedOrigins = [
   'http://localhost:5173',
+  'http://localhost:5175',
   'http://localhost:3000',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:3000',
@@ -85,9 +92,17 @@ app.use('/api', apiRateLimiter);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Serve uploaded assets statically (uploads/products)
+// Serve uploaded assets statically with strict nosniff + sandbox CSP headers
 const uploadsDir = path.resolve(__dirname, '../uploads');
-app.use('/uploads', express.static(uploadsDir));
+app.use(
+  '/uploads',
+  express.static(uploadsDir, {
+    setHeaders: (res) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
+  })
+);
 
 // Root info endpoint - Documents core API modules & health checks
 app.get('/', (_req: Request, res: Response) => {
@@ -177,8 +192,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-// Database connection verification endpoint
-app.get('/api/db-test', async (_req: Request, res: Response) => {
+// Database connection verification endpoint (restricted to superadmin/admin)
+app.get('/api/db-test', adminAuthMiddleware, requireAdminRole('superadmin', 'admin'), async (_req: Request, res: Response) => {
   try {
     const connectionResult = await testConnection();
     if (!connectionResult.success) {
@@ -267,6 +282,11 @@ app.use('/banner', adminBannerRoutes); // Direct alias for legacy frontend /bann
 // Admin Settings routes
 app.use('/api/admin/settings', adminSettingsRoutes);
 app.use('/settings', adminSettingsRoutes); // Direct alias for frontend /settings/* calls
+
+// Customer & Admin Product Reviews routes
+app.use('/api/reviews', reviewRoutes);
+app.use('/api/admin/reviews', adminReviewRoutes);
+app.use('/admin/reviews', adminReviewRoutes);
 
 // Public Policies route for customer storefront
 app.use('/api/policies', publicPolicyRoutes);

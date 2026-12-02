@@ -1,5 +1,31 @@
 import { Request, Response } from 'express';
 import { AdminService } from '../services/adminService';
+import { addToBlocklist } from '../utils/tokenBlocklist';
+
+function isSelfAdminTarget(req: Request, rawId?: string | string[]): {
+  authorized: boolean;
+  targetAdminId: string | number;
+} {
+  const admin = req.admin;
+  if (!admin) {
+    return { authorized: false, targetAdminId: '' };
+  }
+
+  const normalizedRaw = Array.isArray(rawId) ? rawId[0] : rawId;
+  const cleanTarget = (normalizedRaw || '').trim();
+  if (!cleanTarget) {
+    return { authorized: true, targetAdminId: admin.id };
+  }
+
+  const matchesSelf =
+    cleanTarget === String(admin.id) ||
+    (Boolean(admin.admin_uuid) && cleanTarget === String(admin.admin_uuid));
+
+  return {
+    authorized: matchesSelf,
+    targetAdminId: matchesSelf ? admin.id : cleanTarget
+  };
+}
 
 export class AdminController {
   /**
@@ -69,8 +95,19 @@ export class AdminController {
 
   /**
    * POST /api/admin/auth/logout
+   * Revoke current admin JWT token
    */
-  public static logout = async (_req: Request, res: Response): Promise<void> => {
+  public static logout = async (req: Request, res: Response): Promise<void> => {
+    const token =
+      req.adminToken ||
+      (req.headers.authorization?.startsWith('Bearer ')
+        ? req.headers.authorization.split(' ')[1]?.trim()
+        : '');
+
+    if (token) {
+      addToBlocklist(token);
+    }
+
     res.status(200).json({
       success: true,
       status: 'success',
@@ -80,13 +117,32 @@ export class AdminController {
 
   /**
    * GET /api/admin/profile/:id or GET /admin/:adminId/profile
-   * Return authenticated admin profile
+   * Return authenticated admin profile (self only, or superadmin)
    */
   public static getProfile = async (req: Request, res: Response): Promise<void> => {
     try {
       const rawId = req.params.id || req.params.adminId;
-      const adminId = Array.isArray(rawId) ? rawId[0] : rawId;
-      const profile = await AdminService.getProfile(adminId);
+      const { authorized, targetAdminId } = isSelfAdminTarget(req, rawId);
+
+      if (!req.admin) {
+        res.status(401).json({
+          success: false,
+          status: 'error',
+          message: 'Admin authentication required.'
+        });
+        return;
+      }
+
+      if (!authorized && req.admin.role !== 'superadmin') {
+        res.status(403).json({
+          success: false,
+          status: 'error',
+          message: 'Forbidden. You can only access your own admin profile.'
+        });
+        return;
+      }
+
+      const profile = await AdminService.getProfile(targetAdminId || req.admin.id);
       const nameParts = (profile.full_name || '').trim().split(' ');
       const firstName = nameParts[0] || profile.username;
       const lastName = nameParts.slice(1).join(' ');
@@ -127,9 +183,28 @@ export class AdminController {
    */
   public static updateProfile = async (req: Request, res: Response): Promise<void> => {
     try {
-      const rawId = req.params.id || req.params.adminId || (req as any).admin?.adminId;
-      const adminId = Array.isArray(rawId) ? rawId[0] : rawId;
+      if (!req.admin) {
+        res.status(401).json({
+          success: false,
+          status: 'error',
+          message: 'Admin authentication required.'
+        });
+        return;
+      }
 
+      const rawId = req.params.id || req.params.adminId;
+      const { authorized, targetAdminId } = isSelfAdminTarget(req, rawId);
+
+      if (!authorized && req.admin.role !== 'superadmin') {
+        res.status(403).json({
+          success: false,
+          status: 'error',
+          message: 'Forbidden. You can only update your own admin profile.'
+        });
+        return;
+      }
+
+      const adminId = targetAdminId || req.admin.id;
       if (!adminId) {
         res.status(400).json({
           success: false,
@@ -152,8 +227,11 @@ export class AdminController {
       let avatarUrl: string | undefined = undefined;
       if (req.file) {
         avatarUrl = `/uploads/avatars/${req.file.filename}`;
-      } else if (req.body.avatar_url) {
-        avatarUrl = req.body.avatar_url;
+      } else if (typeof req.body.avatar_url === 'string' && req.body.avatar_url.trim()) {
+        const candidateUrl = req.body.avatar_url.trim();
+        if (candidateUrl.startsWith('/uploads/') || /^https?:\/\//i.test(candidateUrl)) {
+          avatarUrl = candidateUrl;
+        }
       }
 
       const updated = await AdminService.updateProfile(adminId, {
@@ -167,6 +245,19 @@ export class AdminController {
       const resFirstName = nameParts[0] || updated.username;
       const resLastName = nameParts.slice(1).join(' ');
 
+      let parsedSocialLinks: Record<string, any> = {};
+      if (req.body.socialLinks) {
+        if (typeof req.body.socialLinks === 'string') {
+          try {
+            parsedSocialLinks = JSON.parse(req.body.socialLinks);
+          } catch {
+            parsedSocialLinks = {};
+          }
+        } else if (typeof req.body.socialLinks === 'object') {
+          parsedSocialLinks = req.body.socialLinks;
+        }
+      }
+
       const enrichedProfile = {
         ...updated,
         firstName: resFirstName,
@@ -176,7 +267,7 @@ export class AdminController {
           lastName: resLastName,
           email: updated.email,
           phone: req.body.phone || '',
-          socialLinks: req.body.socialLinks ? (typeof req.body.socialLinks === 'string' ? JSON.parse(req.body.socialLinks) : req.body.socialLinks) : {}
+          socialLinks: parsedSocialLinks
         }
       };
 
@@ -203,20 +294,38 @@ export class AdminController {
    */
   public static changePassword = async (req: Request, res: Response): Promise<void> => {
     try {
-      const rawId = req.params.id || req.params.adminId || (req as any).admin?.adminId;
-      const adminId = Array.isArray(rawId) ? rawId[0] : rawId;
-
-      if (!adminId) {
-        res.status(400).json({
+      if (!req.admin) {
+        res.status(401).json({
           success: false,
           status: 'error',
-          message: 'Admin ID is required.'
+          message: 'Admin authentication required.'
+        });
+        return;
+      }
+
+      const rawId = req.params.id || req.params.adminId;
+      const { authorized } = isSelfAdminTarget(req, rawId);
+
+      if (!authorized) {
+        res.status(403).json({
+          success: false,
+          status: 'error',
+          message: 'Forbidden. You can only change your own password.'
         });
         return;
       }
 
       const currentPassword = req.body.currentPassword || req.body.oldPassword;
       const newPassword = req.body.newPassword || req.body.password;
+
+      if (!currentPassword || !String(currentPassword).trim()) {
+        res.status(400).json({
+          success: false,
+          status: 'error',
+          message: 'Current password is required.'
+        });
+        return;
+      }
 
       if (!newPassword) {
         res.status(400).json({
@@ -227,7 +336,7 @@ export class AdminController {
         return;
       }
 
-      const result = await AdminService.changePassword(adminId, currentPassword, newPassword);
+      const result = await AdminService.changePassword(req.admin.id, currentPassword, newPassword);
 
       res.status(200).json({
         success: true,

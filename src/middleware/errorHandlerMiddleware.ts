@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { isProductionEnv } from '../config/security';
 
 export interface AppError extends Error {
   statusCode?: number;
@@ -18,7 +19,7 @@ export const centralizedErrorHandler = (
   res: Response,
   _next: NextFunction
 ): void => {
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isProduction = isProductionEnv();
   let statusCode = err.statusCode || err.status || 500;
   let message = err.message || 'Internal server error';
 

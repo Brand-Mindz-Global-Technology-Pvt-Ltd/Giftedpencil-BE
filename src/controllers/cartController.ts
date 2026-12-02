@@ -6,8 +6,7 @@ import { CartValidator } from '../validators/cartValidator';
 import { CartIdentity } from '../repositories/cartRepository';
 import { JwtUserPayload } from '../types/auth';
 import { isTokenBlocked } from '../utils/tokenBlocklist';
-
-const JWT_SECRET: string = process.env.JWT_SECRET || 'the-gifted-pencil-dev-secret-key-2026';
+import { getJwtSecret, isProductionEnv } from '../config/security';
 
 /**
  * Parse raw Cookie header string into key-value pairs
@@ -41,7 +40,7 @@ export function resolveCartIdentity(req: Request, res?: Response): CartIdentity 
     const token = authHeader.split(' ')[1]?.trim();
     if (token && !isTokenBlocked(token)) {
       try {
-        const decoded = jwt.verify(token, JWT_SECRET) as JwtUserPayload;
+        const decoded = jwt.verify(token, getJwtSecret()) as JwtUserPayload;
         if (decoded && decoded.userId) {
           const numId = Number(String(decoded.userId).replace(/\D/g, ''));
           if (!isNaN(numId) && numId > 0) {
@@ -83,7 +82,7 @@ export function resolveCartIdentity(req: Request, res?: Response): CartIdentity 
 
   // 5. Persist guest session via Set-Cookie and response header
   if (res && !res.headersSent) {
-    const isProduction = process.env.NODE_ENV === 'production';
+    const isProduction = isProductionEnv();
     res.cookie('tgp_cart_session', guestSessionId, {
       httpOnly: true,
       sameSite: isProduction ? 'none' : 'lax',

@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { DashboardController } from '../controllers/dashboardController';
-import { adminAuthMiddleware } from '../middleware/adminAuthMiddleware';
+import { adminAuthMiddleware, requireAdminRole } from '../middleware/adminAuthMiddleware';
 
 const router = Router();
 
-// Protect all Dashboard endpoints with Admin authentication
+// Protect all Dashboard endpoints with Admin authentication & authorized roles
 router.use(adminAuthMiddleware);
+router.use(requireAdminRole('superadmin', 'admin', 'manager', 'support'));
 
 // Unified Dashboard Overview & Summary APIs (Required: total products, orders, customers, sales, recent orders, status summary)
 router.get('/', DashboardController.getDashboardOverview);

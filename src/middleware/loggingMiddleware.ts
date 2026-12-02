@@ -11,7 +11,9 @@ const SENSITIVE_KEYS = new Set([
   'cardnumber',
   'cvv',
   'otp',
-  'secret'
+  'secret',
+  'verificationtoken',
+  'resettoken'
 ]);
 
 /**

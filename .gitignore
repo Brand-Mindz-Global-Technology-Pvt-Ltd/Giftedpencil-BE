@@ -15,3 +15,8 @@ backup_*.sql
 
 # Runtime uploaded files
 uploads/
+uploads/products/
+uploads/banners/
+uploads/avatars/
+uploads/settings/
+uploads/settings/store.json

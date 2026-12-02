@@ -1,13 +1,56 @@
 import { Request, Response } from 'express';
 import { AdminSettingsRepository } from '../repositories/adminSettingsRepository';
 
+const SAFE_KEY_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function resolveAuthorizedSettingsKey(req: Request, res: Response): string | null {
+  const admin = req.admin;
+  if (!admin) {
+    res.status(401).json({
+      success: false,
+      status: 'error',
+      message: 'Admin authentication required.'
+    });
+    return null;
+  }
+
+  const rawId = String(req.params.adminId || req.params.id || 'default').trim();
+  if (!SAFE_KEY_REGEX.test(rawId) || FORBIDDEN_KEYS.has(rawId)) {
+    res.status(400).json({
+      success: false,
+      status: 'error',
+      message: 'Invalid settings identifier.'
+    });
+    return null;
+  }
+
+  const isAllowed =
+    rawId === 'default' ||
+    rawId === String(admin.id) ||
+    (Boolean(admin.admin_uuid) && rawId === String(admin.admin_uuid)) ||
+    admin.role === 'superadmin';
+
+  if (!isAllowed) {
+    res.status(403).json({
+      success: false,
+      status: 'error',
+      message: 'Forbidden. You cannot access settings for another admin ID.'
+    });
+    return null;
+  }
+
+  return rawId;
+}
+
 export class AdminSettingsController {
   /**
    * GET /settings/getcompany/:adminId or GET /api/admin/settings/company/:adminId
    */
   public static getCompany = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getCompany(adminId);
 
       if (!data) {
@@ -38,7 +81,8 @@ export class AdminSettingsController {
    */
   public static postCompany = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { companyName, email, phone, address } = req.body;
 
       let logoUrl: string | undefined = undefined;
@@ -75,7 +119,8 @@ export class AdminSettingsController {
    */
   public static getTerms = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getTerms(adminId);
 
       if (!data) {
@@ -106,7 +151,8 @@ export class AdminSettingsController {
    */
   public static postTerms = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { title, content } = req.body;
 
       if (!content || !content.trim()) {
@@ -140,7 +186,8 @@ export class AdminSettingsController {
    */
   public static getPrivacy = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getPrivacy(adminId);
 
       if (!data) {
@@ -171,7 +218,8 @@ export class AdminSettingsController {
    */
   public static postPrivacy = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { title, content } = req.body;
 
       if (!content || !content.trim()) {
@@ -205,7 +253,8 @@ export class AdminSettingsController {
    */
   public static getCookie = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getCookie(adminId);
 
       if (!data) {
@@ -236,7 +285,8 @@ export class AdminSettingsController {
    */
   public static postCookie = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { title, content } = req.body;
 
       if (!content || !content.trim()) {
@@ -270,7 +320,8 @@ export class AdminSettingsController {
    */
   public static getShipping = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getShipping(adminId);
 
       if (!data) {
@@ -301,7 +352,8 @@ export class AdminSettingsController {
    */
   public static postShipping = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { title, content } = req.body;
 
       if (!content || !content.trim()) {
@@ -335,7 +387,8 @@ export class AdminSettingsController {
    */
   public static getReturnRefund = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const data = AdminSettingsRepository.getReturnRefund(adminId);
 
       if (!data) {
@@ -366,7 +419,8 @@ export class AdminSettingsController {
    */
   public static postReturnRefund = async (req: Request, res: Response): Promise<void> => {
     try {
-      const adminId = String(req.params.adminId || req.params.id || 'default');
+      const adminId = resolveAuthorizedSettingsKey(req, res);
+      if (!adminId) return;
       const { title, content } = req.body;
 
       if (!content || !content.trim()) {

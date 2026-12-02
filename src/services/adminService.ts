@@ -8,8 +8,8 @@ import {
   AdminRegisterInput,
   JwtAdminPayload
 } from '../types/admin';
+import { getAdminJwtSecret } from '../config/security';
 
-const ADMIN_JWT_SECRET: string = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || 'the-gifted-pencil-admin-secret-2026';
 const ADMIN_JWT_EXPIRY: string = process.env.ADMIN_JWT_EXPIRY || '12h';
 const BCRYPT_SALT_ROUNDS = 10;
 
@@ -45,7 +45,7 @@ export class AdminService {
       type: 'admin'
     };
 
-    return jwt.sign(payload, ADMIN_JWT_SECRET, {
+    return jwt.sign(payload, getAdminJwtSecret(), {
       expiresIn: ADMIN_JWT_EXPIRY as any
     });
   }
@@ -199,13 +199,19 @@ export class AdminService {
   }
 
   /**
-   * Change admin password with current password verification
+   * Change admin password with mandatory current password verification
    */
   public static async changePassword(
     id: number | string,
     currentPassword?: string,
     newPassword?: string
   ): Promise<{ message: string }> {
+    if (!currentPassword || !String(currentPassword).trim()) {
+      const err: any = new Error('Current password is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
     if (!newPassword || newPassword.trim().length < 6) {
       const err: any = new Error('New password must be at least 6 characters long.');
       err.statusCode = 400;
@@ -219,14 +225,11 @@ export class AdminService {
       throw err;
     }
 
-    // Verify current password if provided
-    if (currentPassword) {
-      const isMatch = await bcrypt.compare(currentPassword, admin.password_hash);
-      if (!isMatch) {
-        const err: any = new Error('Current password is incorrect.');
-        err.statusCode = 400;
-        throw err;
-      }
+    const isMatch = await bcrypt.compare(String(currentPassword), admin.password_hash);
+    if (!isMatch) {
+      const err: any = new Error('Current password is incorrect.');
+      err.statusCode = 400;
+      throw err;
     }
 
     const newHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);

@@ -285,6 +285,11 @@ export class AdminOrderRepository {
 
     const normalizedStatus = this.normalizeDbStatus(rawStatus);
 
+    if (normalizedStatus === 'Cancelled') {
+      const cancelResult = await this.cancelOrder(existing.id);
+      return cancelResult.order || existing;
+    }
+
     await pool.query(
       `UPDATE orders 
        SET order_status = ?,
@@ -297,12 +302,11 @@ export class AdminOrderRepository {
   }
 
   /**
-   * Cancel an order safely:
-   * - Validates existence
-   * - Rejects already-cancelled orders
-   * - Rejects delivered orders
-   * - Updates ONLY order_status = 'Cancelled' and updated_at = CURRENT_TIMESTAMP
-   * - Leaves items, payment, pricing, addresses untouched
+   * Cancel an order safely inside a transaction:
+   * - Locks order row FOR UPDATE
+   * - Rejects already-cancelled and delivered orders
+   * - Restores deducted stock_quantity on products from order_items (or legacy product_id/quantity)
+   * - Updates order_status = 'Cancelled' and updated_at = CURRENT_TIMESTAMP
    */
   public static async cancelOrder(
     idOrRef: string | number,
@@ -313,22 +317,77 @@ export class AdminOrderRepository {
       return { success: false, statusCode: 404, message: `Order "${idOrRef}" not found` };
     }
 
-    const currentStatus = String(existing.orderStatus).toLowerCase();
-    if (currentStatus === 'cancelled') {
-      return { success: false, statusCode: 400, message: `Order #${existing.orderId} is already cancelled` };
-    }
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
 
-    if (currentStatus === 'delivered') {
-      return { success: false, statusCode: 400, message: `Delivered orders cannot be cancelled` };
-    }
+      const [lockedOrders] = await connection.query<RowDataPacket[]>(
+        'SELECT id, order_reference, order_status, product_id, quantity FROM orders WHERE id = ? FOR UPDATE',
+        [existing.id]
+      );
 
-    await pool.query(
-      `UPDATE orders 
-       SET order_status = 'Cancelled',
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [existing.id]
-    );
+      if (lockedOrders.length === 0) {
+        await connection.rollback();
+        return { success: false, statusCode: 404, message: `Order "${idOrRef}" not found` };
+      }
+
+      const orderRow = lockedOrders[0];
+      const currentStatus = String(orderRow.order_status || '').toLowerCase();
+      const displayId = orderRow.order_reference || orderRow.id;
+
+      if (currentStatus === 'cancelled') {
+        await connection.rollback();
+        return { success: false, statusCode: 400, message: `Order #${displayId} is already cancelled` };
+      }
+
+      if (currentStatus === 'delivered') {
+        await connection.rollback();
+        return { success: false, statusCode: 400, message: `Delivered orders cannot be cancelled` };
+      }
+
+      // Restore stock quantities from order_items (fallback to legacy columns if no line items)
+      const [itemRows] = await connection.query<RowDataPacket[]>(
+        'SELECT product_id, quantity FROM order_items WHERE order_id = ?',
+        [orderRow.id]
+      );
+
+      if (itemRows.length > 0) {
+        for (const item of itemRows) {
+          const pId = Number(item.product_id);
+          const qty = Number(item.quantity);
+          if (Number.isInteger(pId) && pId > 0 && Number.isInteger(qty) && qty > 0) {
+            await connection.query(
+              'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
+              [qty, pId]
+            );
+          }
+        }
+      } else if (orderRow.product_id && orderRow.quantity) {
+        const pId = Number(orderRow.product_id);
+        const qty = Number(orderRow.quantity);
+        if (Number.isInteger(pId) && pId > 0 && Number.isInteger(qty) && qty > 0) {
+          await connection.query(
+            'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
+            [qty, pId]
+          );
+        }
+      }
+
+      await connection.query(
+        `UPDATE orders
+         SET order_status = 'Cancelled',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [orderRow.id]
+      );
+
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
 
     const updated = await this.findOrderByIdOrReference(existing.id);
     if (!updated) {

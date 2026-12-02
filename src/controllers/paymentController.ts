@@ -1,9 +1,10 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { PaymentService } from '../services/paymentService';
+import { resolveCartIdentity } from './cartController';
 import { JwtUserPayload } from '../types/auth';
-
-const JWT_SECRET: string = process.env.JWT_SECRET || 'the-gifted-pencil-dev-secret-key-2026';
+import { getJwtSecret } from '../config/security';
+import { isTokenBlocked } from '../utils/tokenBlocklist';
 
 function extractUserId(req: Request): string | undefined {
   if (req.user?.id) {
@@ -12,10 +13,10 @@ function extractUserId(req: Request): string | undefined {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1]?.trim();
-    if (token) {
+    if (token && !isTokenBlocked(token)) {
       try {
-        const decoded = jwt.verify(token, JWT_SECRET) as JwtUserPayload;
-        return decoded.userId;
+        const decoded = jwt.verify(token, getJwtSecret()) as JwtUserPayload;
+        return decoded.userId ? String(decoded.userId) : undefined;
       } catch {
         // invalid token
       }
@@ -44,7 +45,8 @@ export class PaymentController {
   public static createOrder = async (req: Request, res: Response): Promise<void> => {
     try {
       const userId = extractUserId(req);
-      const result = await PaymentService.createPaymentOrder(req.body, userId);
+      const cartIdentity = resolveCartIdentity(req, res);
+      const result = await PaymentService.createPaymentOrder(req.body, userId, cartIdentity);
       res.status(201).json({
         status: 'success',
         message: 'Simulated payment order created.',

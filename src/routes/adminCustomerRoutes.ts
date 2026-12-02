@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { AdminCustomerController } from '../controllers/adminCustomerController';
-import { adminAuthMiddleware } from '../middleware/adminAuthMiddleware';
+import { adminAuthMiddleware, requireAdminRole } from '../middleware/adminAuthMiddleware';
 
 const router = Router();
 
-// Protect all admin customer endpoints with admin JWT authentication
+// Protect all admin customer endpoints with admin JWT authentication & base role guard
 router.use(adminAuthMiddleware);
+router.use(requireAdminRole('superadmin', 'admin', 'manager', 'support'));
 
 // 1. List customers (with pagination, search, status filtering, and sorting)
 router.get('/', AdminCustomerController.listCustomers);
@@ -18,7 +19,7 @@ router.get('/export', AdminCustomerController.exportCustomers);
 router.get('/:customerId/orders', AdminCustomerController.getCustomerOrders);
 
 // 4. Update customer status
-router.patch('/:customerId/status', AdminCustomerController.updateCustomerStatus);
+router.patch('/:customerId/status', requireAdminRole('superadmin', 'admin'), AdminCustomerController.updateCustomerStatus);
 
 // 5. Get customer details by ID or UUID
 router.get('/:customerId', AdminCustomerController.getCustomerById);

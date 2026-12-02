@@ -1,10 +1,14 @@
 import app from './app';
 import { testConnection } from './config/db';
+import { validateSecurityConfig } from './config/security';
 
 const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
+    // Enforce required production secrets before accepting traffic
+    validateSecurityConfig();
+
     // Verify database connection at startup
     const dbStatus = await testConnection();
     if (dbStatus.success) {

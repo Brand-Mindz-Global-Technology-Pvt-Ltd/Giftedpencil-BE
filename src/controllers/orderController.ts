@@ -1,10 +1,12 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { OrderService } from '../services/orderService';
+import { OrderRepository } from '../repositories/orderRepository';
+import { PaymentRepository } from '../repositories/paymentRepository';
 import { resolveCartIdentity } from './cartController';
 import { JwtUserPayload } from '../types/auth';
-
-const JWT_SECRET: string = process.env.JWT_SECRET || 'the-gifted-pencil-dev-secret-key-2026';
+import { getJwtSecret, isProductionEnv } from '../config/security';
+import { isTokenBlocked } from '../utils/tokenBlocklist';
 
 /**
  * Safely extract authenticated user ID from req.user or Authorization header
@@ -16,9 +18,9 @@ function extractUserId(req: Request): string | undefined {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1]?.trim();
-    if (token) {
+    if (token && !isTokenBlocked(token)) {
       try {
-        const decoded = jwt.verify(token, JWT_SECRET) as JwtUserPayload;
+        const decoded = jwt.verify(token, getJwtSecret()) as JwtUserPayload;
         return decoded.userId ? String(decoded.userId) : undefined;
       } catch {
         // invalid token
@@ -232,6 +234,14 @@ export class OrderController {
    */
   public static verifyPayment = async (req: Request, res: Response): Promise<void> => {
     try {
+      if (isProductionEnv()) {
+        res.status(503).json({
+          status: 'error',
+          message: 'Payment gateway verification is unavailable until live payment gateway credentials are configured.'
+        });
+        return;
+      }
+
       const { order_reference, payment_id, phone } = req.body;
       const userId = extractUserId(req);
 
@@ -243,7 +253,7 @@ export class OrderController {
         return;
       }
 
-      if (!payment_id) {
+      if (!payment_id || typeof payment_id !== 'string' || !payment_id.trim()) {
         res.status(400).json({
           status: 'error',
           message: 'Missing payment transaction identifier.'
@@ -251,7 +261,14 @@ export class OrderController {
         return;
       }
 
-      const order = await OrderService.getOrderDetails(order_reference);
+      const order = await OrderRepository.findByIdOrReference(String(order_reference));
+      if (!order) {
+        res.status(404).json({
+          status: 'error',
+          message: `Order with reference or ID "${order_reference}" not found.`
+        });
+        return;
+      }
 
       // Replay prevention
       if (order.payment_status === 'Paid') {
@@ -280,11 +297,18 @@ export class OrderController {
           });
           return;
         }
-      } else if (phone) {
-        // Guest order phone verification
+      } else {
+        // Guest order mandatory phone verification
+        if (!phone || !String(phone).trim()) {
+          res.status(403).json({
+            status: 'error',
+            message: 'Phone number verification is required to verify payment for a guest order.'
+          });
+          return;
+        }
         const inputClean = String(phone).replace(/[\s-]/g, '').slice(-10);
         const orderClean = order.phone.replace(/[\s-]/g, '').slice(-10);
-        if (inputClean !== orderClean) {
+        if (inputClean.length < 10 || inputClean !== orderClean) {
           res.status(403).json({
             status: 'error',
             message: 'Access denied. Provided phone number does not match guest order.'
@@ -293,12 +317,41 @@ export class OrderController {
         }
       }
 
-      const updated = await OrderService.updateOrderPayment(order_reference, 'Paid', payment_id);
+      // Do not trust unverified client-supplied payment IDs: verify matching DB payment transaction
+      const paymentRecord = await PaymentRepository.findByTransactionId(payment_id.trim());
+      if (!paymentRecord) {
+        res.status(400).json({
+          status: 'error',
+          message: 'Invalid or unrecognized payment transaction identifier.'
+        });
+        return;
+      }
+
+      const matchesOrderRef =
+        paymentRecord.raw.order_reference === order.order_reference ||
+        (paymentRecord.raw.order_id && String(paymentRecord.raw.order_id) === String(order.id));
+      if (!matchesOrderRef || Number(paymentRecord.raw.amount) !== Number(order.total_price)) {
+        res.status(400).json({
+          status: 'error',
+          message: 'Payment transaction does not match order reference or amount.'
+        });
+        return;
+      }
+
+      if (paymentRecord.raw.payment_status !== 'SUCCESS') {
+        res.status(400).json({
+          status: 'error',
+          message: 'Payment transaction has not completed verification.'
+        });
+        return;
+      }
+
+      const updated = await OrderService.updateOrderPayment(order.order_reference, 'Paid', payment_id.trim());
 
       res.status(200).json({
         status: 'success',
         message: 'Payment verified successfully.',
-        order_reference: updated?.order_reference || order_reference
+        order_reference: updated?.order_reference || order.order_reference
       });
     } catch (error: any) {
       const statusCode = error.statusCode || 400;

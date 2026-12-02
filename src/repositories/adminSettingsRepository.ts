@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { sanitizePolicyHtml } from '../utils/htmlSanitizer';
 
 export interface CompanySettingData {
   companyName: string;
@@ -26,6 +27,24 @@ export interface AdminSettingsStore {
 }
 
 const STORAGE_FILE = path.resolve(__dirname, '../../uploads/settings/store.json');
+const SAFE_KEY_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeStoreKey(adminId: string): string {
+  const clean = String(adminId || 'default').trim();
+  if (!SAFE_KEY_REGEX.test(clean) || FORBIDDEN_KEYS.has(clean)) {
+    return 'default';
+  }
+  return clean;
+}
+
+function sanitizePolicyRecord(policy: PolicySettingData | null): PolicySettingData | null {
+  if (!policy) return null;
+  return {
+    ...policy,
+    content: sanitizePolicyHtml(policy.content)
+  };
+}
 
 export class AdminSettingsRepository {
   private static ensureStorage(): AdminSettingsStore {
@@ -91,12 +110,14 @@ export class AdminSettingsRepository {
 
   public static getCompany(adminId: string): CompanySettingData | null {
     const store = this.ensureStorage();
-    return store.company[adminId] || store.company['default'] || null;
+    const key = sanitizeStoreKey(adminId);
+    return store.company[key] || store.company['default'] || null;
   }
 
   public static saveCompany(adminId: string, data: Partial<CompanySettingData>): CompanySettingData {
     const store = this.ensureStorage();
-    const existing = store.company[adminId] || store.company['default'] || {
+    const key = sanitizeStoreKey(adminId);
+    const existing = store.company[key] || store.company['default'] || {
       companyName: '',
       email: '',
       phone: '',
@@ -110,7 +131,7 @@ export class AdminSettingsRepository {
       updatedAt: new Date().toISOString()
     };
 
-    store.company[adminId] = updated;
+    store.company[key] = updated;
     store.company['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -118,17 +139,19 @@ export class AdminSettingsRepository {
 
   public static getTerms(adminId: string): PolicySettingData | null {
     const store = this.ensureStorage();
-    return store.terms[adminId] || store.terms['default'] || null;
+    const key = sanitizeStoreKey(adminId);
+    return sanitizePolicyRecord(store.terms[key] || store.terms['default'] || null);
   }
 
   public static saveTerms(adminId: string, title: string, content: string): PolicySettingData {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     const updated: PolicySettingData = {
-      title: title || 'Terms & Conditions',
-      content,
+      title: String(title || 'Terms & Conditions').trim(),
+      content: sanitizePolicyHtml(content),
       updatedAt: new Date().toISOString()
     };
-    store.terms[adminId] = updated;
+    store.terms[key] = updated;
     store.terms['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -136,17 +159,19 @@ export class AdminSettingsRepository {
 
   public static getPrivacy(adminId: string): PolicySettingData | null {
     const store = this.ensureStorage();
-    return store.privacy[adminId] || store.privacy['default'] || null;
+    const key = sanitizeStoreKey(adminId);
+    return sanitizePolicyRecord(store.privacy[key] || store.privacy['default'] || null);
   }
 
   public static savePrivacy(adminId: string, title: string, content: string): PolicySettingData {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     const updated: PolicySettingData = {
-      title: title || 'Privacy Policy',
-      content,
+      title: String(title || 'Privacy Policy').trim(),
+      content: sanitizePolicyHtml(content),
       updatedAt: new Date().toISOString()
     };
-    store.privacy[adminId] = updated;
+    store.privacy[key] = updated;
     store.privacy['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -154,17 +179,19 @@ export class AdminSettingsRepository {
 
   public static getCookie(adminId: string): PolicySettingData | null {
     const store = this.ensureStorage();
-    return store.cookie[adminId] || store.cookie['default'] || null;
+    const key = sanitizeStoreKey(adminId);
+    return sanitizePolicyRecord(store.cookie[key] || store.cookie['default'] || null);
   }
 
   public static saveCookie(adminId: string, title: string, content: string): PolicySettingData {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     const updated: PolicySettingData = {
-      title: title || 'Cookie Policy',
-      content,
+      title: String(title || 'Cookie Policy').trim(),
+      content: sanitizePolicyHtml(content),
       updatedAt: new Date().toISOString()
     };
-    store.cookie[adminId] = updated;
+    store.cookie[key] = updated;
     store.cookie['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -172,19 +199,21 @@ export class AdminSettingsRepository {
 
   public static getShipping(adminId: string): PolicySettingData | null {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     if (!store.shipping) store.shipping = {};
-    return store.shipping[adminId] || store.shipping['default'] || null;
+    return sanitizePolicyRecord(store.shipping[key] || store.shipping['default'] || null);
   }
 
   public static saveShipping(adminId: string, title: string, content: string): PolicySettingData {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     if (!store.shipping) store.shipping = {};
     const updated: PolicySettingData = {
-      title: title || 'Shipping & Delivery Policy',
-      content,
+      title: String(title || 'Shipping & Delivery Policy').trim(),
+      content: sanitizePolicyHtml(content),
       updatedAt: new Date().toISOString()
     };
-    store.shipping[adminId] = updated;
+    store.shipping[key] = updated;
     store.shipping['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -192,19 +221,21 @@ export class AdminSettingsRepository {
 
   public static getReturnRefund(adminId: string): PolicySettingData | null {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     if (!store.returnRefund) store.returnRefund = {};
-    return store.returnRefund[adminId] || store.returnRefund['default'] || null;
+    return sanitizePolicyRecord(store.returnRefund[key] || store.returnRefund['default'] || null);
   }
 
   public static saveReturnRefund(adminId: string, title: string, content: string): PolicySettingData {
     const store = this.ensureStorage();
+    const key = sanitizeStoreKey(adminId);
     if (!store.returnRefund) store.returnRefund = {};
     const updated: PolicySettingData = {
-      title: title || 'Return, Refund, Replacement & Cancellation Policy',
-      content,
+      title: String(title || 'Return, Refund, Replacement & Cancellation Policy').trim(),
+      content: sanitizePolicyHtml(content),
       updatedAt: new Date().toISOString()
     };
-    store.returnRefund[adminId] = updated;
+    store.returnRefund[key] = updated;
     store.returnRefund['default'] = updated;
     this.saveStorage(store);
     return updated;
@@ -241,7 +272,7 @@ export class AdminSettingsRepository {
 
     return {
       title: policy.title,
-      content: policy.content,
+      content: sanitizePolicyHtml(policy.content),
       updatedAt: policy.updatedAt
     };
   }

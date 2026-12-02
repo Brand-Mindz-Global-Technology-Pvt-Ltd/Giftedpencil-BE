@@ -4,8 +4,7 @@ import { isTokenBlocked } from '../utils/tokenBlocklist';
 import { UserRepository } from '../repositories/userRepository';
 import { AuthService } from '../services/authService';
 import { JwtUserPayload, User } from '../types/auth';
-
-const JWT_SECRET: string = process.env.JWT_SECRET || 'the-gifted-pencil-dev-secret-key-2026';
+import { getJwtSecret } from '../config/security';
 
 /**
  * Authentication Middleware
@@ -43,7 +42,7 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as JwtUserPayload;
+    const decoded = jwt.verify(token, getJwtSecret()) as JwtUserPayload;
 
     if (!decoded || !decoded.userId) {
       res.status(401).json({

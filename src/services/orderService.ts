@@ -302,9 +302,17 @@ export class OrderService {
   }
 
   /**
-   * Retrieve single order details with ownership verification
+   * Retrieve single order details with strict ownership verification.
+   * Guest orders (user_id === null) cannot be read through authenticated customer lookup;
+   * guests must use verified order tracking (/api/orders/track/:orderRef).
    */
   public static async getOrderDetails(refOrId: string, userId?: string): Promise<Order> {
+    if (!userId) {
+      const err: any = new Error('Authentication required to view order details.');
+      err.statusCode = 401;
+      throw err;
+    }
+
     const order = await OrderRepository.findByIdOrReference(refOrId);
 
     if (!order) {
@@ -313,15 +321,19 @@ export class OrderService {
       throw err;
     }
 
-    // Ownership check: If order has an owner and user ID is provided, enforce match
-    if (order.user_id && userId) {
-      const cleanOrderUserId = String(order.user_id).replace(/\D/g, '');
-      const cleanReqUserId = String(userId).replace(/\D/g, '');
-      if (cleanOrderUserId && cleanReqUserId && cleanOrderUserId !== cleanReqUserId) {
-        const err: any = new Error('Access denied. You do not have permission to view this order.');
-        err.statusCode = 404; // 404 to avoid leaking existence
-        throw err;
-      }
+    // Strict ownership check: reject both guest orders (null user_id) and other users' orders
+    if (!order.user_id) {
+      const err: any = new Error('Order not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const cleanOrderUserId = String(order.user_id).replace(/\D/g, '');
+    const cleanReqUserId = String(userId).replace(/\D/g, '');
+    if (cleanOrderUserId && cleanReqUserId ? cleanOrderUserId !== cleanReqUserId : String(order.user_id) !== String(userId)) {
+      const err: any = new Error('Access denied. You do not have permission to view this order.');
+      err.statusCode = 404; // 404 to avoid leaking existence
+      throw err;
     }
 
     return order;

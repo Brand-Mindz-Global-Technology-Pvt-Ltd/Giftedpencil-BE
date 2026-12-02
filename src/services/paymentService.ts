@@ -1,8 +1,10 @@
 import { PaymentOrder, PaymentVerificationResult } from '../types';
 import { CartService } from './cartService';
+import { CartIdentity } from '../repositories/cartRepository';
 import { PaymentValidator } from '../validators/paymentValidator';
 import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
+import { isProductionEnv } from '../config/security';
 
 export class PaymentService {
   /**
@@ -59,8 +61,17 @@ export class PaymentService {
       address_id?: string;
       phone?: string;
     },
-    userId?: string
+    userId?: string,
+    cartIdentity?: CartIdentity
   ): Promise<{ success: boolean; payment_order: PaymentOrder }> {
+    if (isProductionEnv()) {
+      const err: any = new Error(
+        'Online payment gateway is not configured yet. Simulated payment orders are disabled in production.'
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+
     // 1. Validate COD rejection
     const validation = PaymentValidator.validatePaymentCreation(payload);
     if (!validation.isValid) {
@@ -109,15 +120,18 @@ export class PaymentService {
         }
         orderOwnerId = String(existingOrder.user_id);
       } else {
-        // Guest order: verify guest ownership via phone if provided
-        if (payload.phone) {
-          const inputClean = payload.phone.replace(/[\s-]/g, '').slice(-10);
-          const orderClean = existingOrder.phone.replace(/[\s-]/g, '').slice(-10);
-          if (inputClean !== orderClean) {
-            const err: any = new Error('Access denied. Provided phone number does not match guest order.');
-            err.statusCode = 403;
-            throw err;
-          }
+        // Guest order: require matching guest phone number
+        if (!payload.phone || !String(payload.phone).trim()) {
+          const err: any = new Error('Phone number verification is required to initiate payment for a guest order.');
+          err.statusCode = 403;
+          throw err;
+        }
+        const inputClean = String(payload.phone).replace(/[\s-]/g, '').slice(-10);
+        const orderClean = existingOrder.phone.replace(/[\s-]/g, '').slice(-10);
+        if (inputClean.length < 10 || inputClean !== orderClean) {
+          const err: any = new Error('Access denied. Provided phone number does not match guest order.');
+          err.statusCode = 403;
+          throw err;
         }
       }
 
@@ -137,12 +151,17 @@ export class PaymentService {
       targetOrderRef = existingOrder.order_reference;
       targetOrderId = existingOrder.id;
     } else {
-      // Ad-hoc payment (e.g. direct amount or cart checkout)
-      if (payload.amount !== undefined) {
-        resolvedAmount = Number(payload.amount);
-      } else {
-        const cart = await CartService.getCartSummaryAsync(userId ? { userId: Number(userId) } : undefined);
-        resolvedAmount = cart.grand_total;
+      // Ad-hoc cart payment: strictly compute amount server-side from active cart
+      const resolvedCartIdentity: CartIdentity = cartIdentity || (userId ? { userId: Number(userId) } : { guestSessionId: 'guest-default' });
+      const cart = await CartService.getCartSummaryAsync(resolvedCartIdentity);
+      resolvedAmount = cart.grand_total;
+
+      if (payload.amount !== undefined && Number(payload.amount) !== resolvedAmount) {
+        const err: any = new Error(
+          `Payment amount (₹${Number(payload.amount)}) does not match server-side cart total (₹${resolvedAmount}).`
+        );
+        err.statusCode = 400;
+        throw err;
       }
     }
 
@@ -189,6 +208,14 @@ export class PaymentService {
     },
     userId?: string
   ): Promise<{ success: boolean; verification: PaymentVerificationResult }> {
+    if (isProductionEnv()) {
+      const err: any = new Error(
+        'Payment verification is unavailable until live payment gateway credentials are configured.'
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+
     const validation = PaymentValidator.validatePaymentVerification(payload);
     if (!validation.isValid) {
       const err: any = new Error('Payment verification validation failed');
@@ -255,11 +282,16 @@ export class PaymentService {
           err.statusCode = 403;
           throw err;
         }
-      } else if (payload.phone) {
-        // Guest order phone check
-        const inputClean = payload.phone.replace(/[\s-]/g, '').slice(-10);
+      } else {
+        // Guest order mandatory phone verification
+        if (!payload.phone || !String(payload.phone).trim()) {
+          const err: any = new Error('Phone number verification is required to verify payment for a guest order.');
+          err.statusCode = 403;
+          throw err;
+        }
+        const inputClean = String(payload.phone).replace(/[\s-]/g, '').slice(-10);
         const orderClean = targetOrder.phone.replace(/[\s-]/g, '').slice(-10);
-        if (inputClean !== orderClean) {
+        if (inputClean.length < 10 || inputClean !== orderClean) {
           const err: any = new Error('Access denied. Provided phone number does not match guest order.');
           err.statusCode = 403;
           throw err;
@@ -279,12 +311,14 @@ export class PaymentService {
         targetOrder ? (targetOrder.id || targetOrder.order_reference) : undefined
       );
     } catch (dbErr: any) {
-      console.warn('[PaymentService] MySQL updateStatusWithOrder failed, maintaining fallback:', dbErr.message);
       if (dbErr.message?.includes('already been verified')) {
         const err: any = new Error(dbErr.message);
         err.statusCode = 400;
         throw err;
       }
+      const err: any = new Error('Failed to persist payment verification status.');
+      err.statusCode = dbErr.statusCode || 500;
+      throw err;
     }
 
     const result: PaymentVerificationResult = {
