@@ -6,6 +6,7 @@ import productRoutes from './routes/productRoutes';
 import cartRoutes from './routes/cartRoutes';
 import addressRoutes from './routes/addressRoutes';
 import paymentRoutes from './routes/paymentRoutes';
+import payuRoutes from './payu/payuRoutes';
 import profileRoutes from './routes/profileRoutes';
 import orderRoutes from './routes/orderRoutes';
 import shippingRoutes from './routes/shippingRoutes';
@@ -82,7 +83,7 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept']
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Session-Id']
   })
 );
 
@@ -269,6 +270,7 @@ app.use('/admin/contacts', adminContactRoutes); // Direct alias for frontend adm
 app.use('/contacts', adminContactRoutes); // Direct alias for frontend admin /contacts calls
 
 // Admin Inventory routes
+app.use('/api/payu', payuRoutes);
 app.use('/api/admin/inventory', adminInventoryRoutes);
 app.use('/admin/inventory', adminInventoryRoutes); // Direct alias for frontend admin /admin/inventory calls
 app.use('/inventory', adminInventoryRoutes); // Direct alias for frontend admin /inventory calls

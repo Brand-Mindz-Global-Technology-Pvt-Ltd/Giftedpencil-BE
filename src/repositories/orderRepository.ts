@@ -132,25 +132,24 @@ export class OrderRepository {
   public static async createOrderWithItems(
     orderData: CreateOrderParams,
     items: OrderItem[],
-    cartIdToClear?: number
+    _cartIdToClear?: number
   ): Promise<Order> {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
 
-      // Validate and deduct stock atomically for all ordered items
+      // Validate product existence and available stock (deducted only after verified payment)
       if (items && items.length > 0) {
         for (const item of items) {
           const reqQty = item.quantity || 1;
           const pId = Number(item.product_id);
 
           if (!Number.isInteger(pId) || pId <= 0) {
-            const err: any = new Error(`Invalid product ID ${item.product_id} for stock deduction.`);
+            const err: any = new Error(`Invalid product ID ${item.product_id} for stock validation.`);
             err.statusCode = 400;
             throw err;
           }
 
-          // Lock row to prevent race conditions during concurrent orders
           const [productRows] = await connection.query<RowDataPacket[]>(
             'SELECT id, name, stock_quantity FROM products WHERE id = ? FOR UPDATE',
             [pId]
@@ -168,20 +167,6 @@ export class OrderRepository {
           if (currentStock < reqQty) {
             const err: any = new Error(
               `Insufficient stock for "${productName}". Requested: ${reqQty}, Available: ${currentStock}.`
-            );
-            err.statusCode = 400;
-            throw err;
-          }
-
-          // Deduct stock atomically with conditional non-negative check
-          const [deductResult] = await connection.query<ResultSetHeader>(
-            'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
-            [reqQty, pId, reqQty]
-          );
-
-          if (deductResult.affectedRows === 0) {
-            const err: any = new Error(
-              `Stock deduction failed for "${productName}". Insufficient stock.`
             );
             err.statusCode = 400;
             throw err;
@@ -244,11 +229,6 @@ export class OrderRepository {
             item.total_price
           ]);
         }
-      }
-
-      // If cart clearance is requested, clear items in the exact same transaction
-      if (cartIdToClear && cartIdToClear > 0) {
-        await connection.query('DELETE FROM cart_items WHERE cart_id = ?', [cartIdToClear]);
       }
 
       await connection.commit();
@@ -364,7 +344,9 @@ export class OrderRepository {
   }
 
   /**
-   * Update payment status and payment transaction ID on order
+   * Update payment status and payment transaction ID on order.
+   * Deducts stock and clears authenticated user's active cart atomically
+   * only on the first transition to 'Paid'.
    */
   public static async updatePaymentStatus(
     idOrRef: string | number,
@@ -375,17 +357,100 @@ export class OrderRepository {
     const existing = await this.findByIdOrReference(idOrRef);
     if (!existing) return null;
 
-    const finalOrderStatus = orderStatus || (paymentStatus === 'Paid' ? 'Processing' : existing.order_status);
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
 
-    await pool.query(
-      `UPDATE orders 
-       SET payment_status = ?,
-           payment_id = COALESCE(?, payment_id),
-           order_status = ?,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [paymentStatus, paymentId || null, finalOrderStatus, Number(existing.id)]
-    );
+      const [lockedOrders] = await connection.query<RowDataPacket[]>(
+        'SELECT id, user_id, payment_status, order_status, product_id, quantity FROM orders WHERE id = ? FOR UPDATE',
+        [Number(existing.id)]
+      );
+
+      if (lockedOrders.length === 0) {
+        await connection.rollback();
+        return null;
+      }
+
+      const lockedOrder = lockedOrders[0];
+      const wasAlreadyPaid = String(lockedOrder.payment_status || '').trim().toLowerCase() === 'paid';
+      const isTransitionToPaid = String(paymentStatus || '').trim().toLowerCase() === 'paid';
+
+      if (isTransitionToPaid && !wasAlreadyPaid) {
+        const [itemRows] = await connection.query<RowDataPacket[]>(
+          'SELECT product_id, quantity FROM order_items WHERE order_id = ? ORDER BY id ASC',
+          [lockedOrder.id]
+        );
+
+        const itemsToDeduct: Array<{ product_id: number; quantity: number }> =
+          itemRows.length > 0
+            ? itemRows.map((r) => ({ product_id: Number(r.product_id), quantity: Number(r.quantity) }))
+            : lockedOrder.product_id && lockedOrder.quantity
+              ? [{ product_id: Number(lockedOrder.product_id), quantity: Number(lockedOrder.quantity) }]
+              : [];
+
+        for (const item of itemsToDeduct) {
+          const [productRows] = await connection.query<RowDataPacket[]>(
+            'SELECT id, name, stock_quantity FROM products WHERE id = ? FOR UPDATE',
+            [item.product_id]
+          );
+
+          if (productRows.length === 0) {
+            const err: any = new Error(`Product with ID ${item.product_id} not found for stock deduction.`);
+            err.statusCode = 404;
+            throw err;
+          }
+
+          const currentStock = Number(productRows[0].stock_quantity);
+          const productName = productRows[0].name || `Product #${item.product_id}`;
+          if (currentStock < item.quantity) {
+            const err: any = new Error(
+              `Insufficient stock for "${productName}". Requested: ${item.quantity}, Available: ${currentStock}.`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
+
+          const [deductResult] = await connection.query<ResultSetHeader>(
+            'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+            [item.quantity, item.product_id, item.quantity]
+          );
+
+          if (deductResult.affectedRows === 0) {
+            const err: any = new Error(`Stock deduction failed for "${productName}". Insufficient stock.`);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+
+        if (lockedOrder.user_id) {
+          await connection.query(
+            `DELETE ci FROM cart_items ci
+             INNER JOIN carts c ON c.id = ci.cart_id
+             WHERE c.user_id = ? AND c.status = 'active'`,
+            [lockedOrder.user_id]
+          );
+        }
+      }
+
+      const finalOrderStatus = orderStatus || (isTransitionToPaid ? 'Processing' : lockedOrder.order_status);
+
+      await connection.query(
+        `UPDATE orders
+         SET payment_status = ?,
+             payment_id = COALESCE(?, payment_id),
+             order_status = ?,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [paymentStatus, paymentId || null, finalOrderStatus, lockedOrder.id]
+      );
+
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
 
     return this.findByIdOrReference(existing.id);
   }

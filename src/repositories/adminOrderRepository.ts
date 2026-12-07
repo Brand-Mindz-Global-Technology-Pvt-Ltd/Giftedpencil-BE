@@ -322,7 +322,7 @@ export class AdminOrderRepository {
       await connection.beginTransaction();
 
       const [lockedOrders] = await connection.query<RowDataPacket[]>(
-        'SELECT id, order_reference, order_status, product_id, quantity FROM orders WHERE id = ? FOR UPDATE',
+        'SELECT id, order_reference, order_status, payment_status, product_id, quantity FROM orders WHERE id = ? FOR UPDATE',
         [existing.id]
       );
 
@@ -345,31 +345,34 @@ export class AdminOrderRepository {
         return { success: false, statusCode: 400, message: `Delivered orders cannot be cancelled` };
       }
 
-      // Restore stock quantities from order_items (fallback to legacy columns if no line items)
-      const [itemRows] = await connection.query<RowDataPacket[]>(
-        'SELECT product_id, quantity FROM order_items WHERE order_id = ?',
-        [orderRow.id]
-      );
+      // Restore stock quantities only if payment was actually captured/paid (and stock was deducted)
+      const isPaidOrder = String(orderRow.payment_status || '').trim().toLowerCase() === 'paid';
+      if (isPaidOrder) {
+        const [itemRows] = await connection.query<RowDataPacket[]>(
+          'SELECT product_id, quantity FROM order_items WHERE order_id = ?',
+          [orderRow.id]
+        );
 
-      if (itemRows.length > 0) {
-        for (const item of itemRows) {
-          const pId = Number(item.product_id);
-          const qty = Number(item.quantity);
+        if (itemRows.length > 0) {
+          for (const item of itemRows) {
+            const pId = Number(item.product_id);
+            const qty = Number(item.quantity);
+            if (Number.isInteger(pId) && pId > 0 && Number.isInteger(qty) && qty > 0) {
+              await connection.query(
+                'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
+                [qty, pId]
+              );
+            }
+          }
+        } else if (orderRow.product_id && orderRow.quantity) {
+          const pId = Number(orderRow.product_id);
+          const qty = Number(orderRow.quantity);
           if (Number.isInteger(pId) && pId > 0 && Number.isInteger(qty) && qty > 0) {
             await connection.query(
               'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
               [qty, pId]
             );
           }
-        }
-      } else if (orderRow.product_id && orderRow.quantity) {
-        const pId = Number(orderRow.product_id);
-        const qty = Number(orderRow.quantity);
-        if (Number.isInteger(pId) && pId > 0 && Number.isInteger(qty) && qty > 0) {
-          await connection.query(
-            'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
-            [qty, pId]
-          );
         }
       }
 

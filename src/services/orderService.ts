@@ -22,14 +22,23 @@ export class OrderService {
     const phone = String(input.phone || '').trim().replace(/[\s-]/g, '').slice(-10);
     const email = input.email ? String(input.email).trim().toLowerCase() : undefined;
     const house_details = (input.house_details || input.address || input.street || '').trim();
-    const street_area = (input.street_area || input.colony || input.city || '').trim();
+    const street_area = (input.street_area || input.colony || '').trim();
     const landmark = input.landmark ? String(input.landmark).trim() : undefined;
-    const city = (input.city || 'Chennai').trim();
-    const state = (input.state || 'Tamil Nadu').trim();
-    const pincode = String(input.pincode || '600001').trim();
+    const city = String(input.city || '').trim();
+    const state = String(input.state || '').trim();
+    const pincode = String(input.pincode || '').trim();
 
+    if (!customer_name || phone.length < 10 || !house_details || !city || !state || !/^\d{6}$/.test(pincode)) {
+      const err: any = new Error(
+        'Complete delivery address (name, 10-digit phone, address, city, state, and 6-digit pincode) is required.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const areaPart = street_area ? `, ${street_area}` : '';
     const landmarkPart = landmark ? `, Near ${landmark}` : '';
-    const addressLine = `${house_details}, ${street_area}${landmarkPart}, ${city}, ${state} – ${pincode}`;
+    const addressLine = `${house_details}${areaPart}${landmarkPart}, ${city}, ${state} – ${pincode}`;
 
     return {
       customer_name,
@@ -79,11 +88,11 @@ export class OrderService {
       throw err;
     }
 
-    // Server-side price calculation
+    // Server-side price calculation (consistent with cart/checkout shipping rule)
     const unitPrice = product.price;
     const totalPrice = parseFloat((unitPrice * quantity).toFixed(2));
-    const shippingFee = 0.0;
-    const finalAmount = totalPrice;
+    const shippingFee = totalPrice >= 499 ? 0.0 : 50.0;
+    const finalAmount = parseFloat((totalPrice + shippingFee).toFixed(2));
 
     const orderRef = generateOrderReference();
     const deliverySnapshot = this.formatDeliverySnapshot(input);
@@ -257,13 +266,8 @@ export class OrderService {
 
     const orderRef = generateOrderReference();
 
-    // 4. Resolve cart to clear atomically if items came from active cart
-    let cartIdToClear: number | undefined = undefined;
-    if (itemsFromCart) {
-      cartIdToClear = await CartRepository.findOrCreateActiveCart(resolvedCartIdentity);
-    }
-
-    // 5. Create order and order items in MySQL inside a single transaction
+    // 4. Create pending order and order items in MySQL inside a single transaction
+    //    (Stock deduction and cart clearing occur only after verified payment success)
     const savedOrder = await OrderRepository.createOrderWithItems(
       {
         order_reference: orderRef,
@@ -271,7 +275,9 @@ export class OrderService {
         customer_name: deliverySnapshot.customer_name,
         phone: deliverySnapshot.phone,
         email: deliverySnapshot.email,
-        address: `${deliverySnapshot.house_details}, ${deliverySnapshot.street_area}`,
+        address: deliverySnapshot.street_area
+          ? `${deliverySnapshot.house_details}, ${deliverySnapshot.street_area}`
+          : deliverySnapshot.house_details,
         city: deliverySnapshot.city,
         state: deliverySnapshot.state,
         pincode: deliverySnapshot.pincode,
@@ -284,8 +290,7 @@ export class OrderService {
         payment_status: 'Pending',
         payment_method: input.payment_method || 'Online'
       },
-      verifiedItems,
-      cartIdToClear
+      verifiedItems
     );
 
     return {
