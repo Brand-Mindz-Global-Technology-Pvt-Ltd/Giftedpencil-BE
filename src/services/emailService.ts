@@ -402,4 +402,88 @@ export class EmailService {
       html
     });
   }
+
+  /**
+   * Send a formatted Contact Us enquiry notification to the admin inbox.
+   */
+  public static async sendContactEnquiryNotification(enquiry: {
+    id: string;
+    name: string;
+    email: string;
+    phone?: string;
+    subject?: string;
+    enquiryType?: string;
+    message: string;
+    createdAt: string;
+  }): Promise<SendEmailResult> {
+    const adminInbox = 'thegiftedpenciladmin@gmail.com';
+    const cleanSubject = this.sanitizeHeaderValue(
+      enquiry.subject || enquiry.enquiryType || 'General Enquiry'
+    );
+    const cleanName = this.sanitizeHeaderValue(enquiry.name);
+    const cleanEmail = this.sanitizeHeaderValue(enquiry.email);
+    const cleanPhone = this.sanitizeHeaderValue(enquiry.phone || 'Not provided');
+    const submittedAt = new Date(enquiry.createdAt).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short'
+    });
+
+    const subject = `New Contact Enquiry (#${enquiry.id}): ${cleanSubject}`;
+    const text = [
+      `New Contact Enquiry Received — The Gifted Pencil`,
+      ``,
+      `Enquiry ID: #${enquiry.id}`,
+      `Customer Name: ${cleanName}`,
+      `Email: ${cleanEmail}`,
+      `Phone: ${cleanPhone}`,
+      `Subject: ${cleanSubject}`,
+      `Submitted At: ${submittedAt} (${enquiry.createdAt})`,
+      ``,
+      `Message:`,
+      enquiry.message
+    ].join('\n');
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8" /></head>
+<body style="margin:0;padding:0;background-color:#FAF6F0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#2E1C1A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:580px;background-color:#FFFFFF;border-radius:12px;border:1px solid #EBD7CE;overflow:hidden;">
+          <tr>
+            <td style="background-color:#6B232C;padding:20px 24px;">
+              <h1 style="margin:0;color:#FFFFFF;font-size:18px;font-weight:700;">New Contact Enquiry (#${this.escapeHtml(enquiry.id)})</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="6" style="font-size:14px;border-collapse:collapse;">
+                <tr><td style="color:#6E5A57;width:140px;"><strong>Customer Name</strong></td><td>${this.escapeHtml(cleanName)}</td></tr>
+                <tr><td style="color:#6E5A57;"><strong>Email</strong></td><td>${this.escapeHtml(cleanEmail)}</td></tr>
+                <tr><td style="color:#6E5A57;"><strong>Phone</strong></td><td>${this.escapeHtml(cleanPhone)}</td></tr>
+                <tr><td style="color:#6E5A57;"><strong>Subject</strong></td><td>${this.escapeHtml(cleanSubject)}</td></tr>
+                <tr><td style="color:#6E5A57;"><strong>Submitted At</strong></td><td>${this.escapeHtml(submittedAt)} IST</td></tr>
+              </table>
+              <div style="margin-top:18px;padding:14px 16px;background-color:#FAF6F0;border:1px solid #EBD7CE;border-radius:8px;">
+                <p style="margin:0 0 6px;font-size:12px;font-weight:700;color:#6B232C;text-transform:uppercase;">Message</p>
+                <p style="margin:0;font-size:14px;line-height:1.6;white-space:pre-wrap;">${this.escapeHtml(enquiry.message)}</p>
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+    return this.sendEmail({
+      to: adminInbox,
+      subject,
+      text,
+      html
+    });
+  }
 }
