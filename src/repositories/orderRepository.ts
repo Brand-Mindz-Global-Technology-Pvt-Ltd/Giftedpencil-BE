@@ -1,6 +1,7 @@
 import pool from '../config/db';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
+import { CouponRepository, wrapSchemaUnavailableError } from './couponRepository';
 
 export interface CreateOrderParams {
   order_reference: string;
@@ -16,6 +17,8 @@ export interface CreateOrderParams {
   subtotal: number;
   shipping_fee: number;
   discount_amount?: number;
+  coupon_id?: number | null;
+  coupon_code?: string | null;
   total_price: number;
   order_status?: string;
   payment_status?: string;
@@ -89,6 +92,9 @@ export class OrderRepository {
       total_quantity: totalQuantity,
       subtotal: Number(row.subtotal),
       shipping_fee: Number(row.shipping_fee),
+      discount_amount: row.discount_amount !== undefined ? Number(row.discount_amount) : 0,
+      coupon_id: row.coupon_id ? Number(row.coupon_id) : undefined,
+      coupon_code: row.coupon_code || undefined,
       total_price: Number(row.total_price),
       order_status: row.order_status,
       payment_status: row.payment_status,
@@ -174,7 +180,18 @@ export class OrderRepository {
         }
       }
 
-      const insertOrderSql = `
+      const hasCoupon = Boolean(orderData.coupon_id && orderData.coupon_code);
+      const insertOrderSql = hasCoupon
+        ? `
+        INSERT INTO orders (
+          order_reference, user_id, customer_name, phone, email,
+          address, city, state, pincode, delivery_address_snapshot,
+          subtotal, shipping_fee, discount_amount, coupon_id, coupon_code, total_price,
+          order_status, payment_status, payment_method,
+          product_id, quantity
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+        : `
         INSERT INTO orders (
           order_reference, user_id, customer_name, phone, email,
           address, city, state, pincode, delivery_address_snapshot,
@@ -184,27 +201,62 @@ export class OrderRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
 
-      const [orderResult] = await connection.query<ResultSetHeader>(insertOrderSql, [
-        orderData.order_reference,
-        orderData.user_id || null,
-        orderData.customer_name,
-        orderData.phone,
-        orderData.email || null,
-        orderData.address,
-        orderData.city || null,
-        orderData.state || null,
-        orderData.pincode || null,
-        JSON.stringify(orderData.delivery_address_snapshot),
-        orderData.subtotal,
-        orderData.shipping_fee,
-        orderData.discount_amount || 0,
-        orderData.total_price,
-        orderData.order_status || 'Pending',
-        orderData.payment_status || 'Pending',
-        orderData.payment_method || 'Online',
-        orderData.product_id || null,
-        orderData.quantity || null
-      ]);
+      const insertParams = hasCoupon
+        ? [
+            orderData.order_reference,
+            orderData.user_id || null,
+            orderData.customer_name,
+            orderData.phone,
+            orderData.email || null,
+            orderData.address,
+            orderData.city || null,
+            orderData.state || null,
+            orderData.pincode || null,
+            JSON.stringify(orderData.delivery_address_snapshot),
+            orderData.subtotal,
+            orderData.shipping_fee,
+            orderData.discount_amount || 0,
+            orderData.coupon_id,
+            orderData.coupon_code,
+            orderData.total_price,
+            orderData.order_status || 'Pending',
+            orderData.payment_status || 'Pending',
+            orderData.payment_method || 'Online',
+            orderData.product_id || null,
+            orderData.quantity || null
+          ]
+        : [
+            orderData.order_reference,
+            orderData.user_id || null,
+            orderData.customer_name,
+            orderData.phone,
+            orderData.email || null,
+            orderData.address,
+            orderData.city || null,
+            orderData.state || null,
+            orderData.pincode || null,
+            JSON.stringify(orderData.delivery_address_snapshot),
+            orderData.subtotal,
+            orderData.shipping_fee,
+            orderData.discount_amount || 0,
+            orderData.total_price,
+            orderData.order_status || 'Pending',
+            orderData.payment_status || 'Pending',
+            orderData.payment_method || 'Online',
+            orderData.product_id || null,
+            orderData.quantity || null
+          ];
+
+      let orderResult: ResultSetHeader;
+      try {
+        const [res] = await connection.query<ResultSetHeader>(insertOrderSql, insertParams);
+        orderResult = res;
+      } catch (err) {
+        if (hasCoupon) {
+          wrapSchemaUnavailableError(err);
+        }
+        throw err;
+      }
 
       const orderId = orderResult.insertId;
 
@@ -362,7 +414,7 @@ export class OrderRepository {
       await connection.beginTransaction();
 
       const [lockedOrders] = await connection.query<RowDataPacket[]>(
-        'SELECT id, user_id, payment_status, order_status, product_id, quantity FROM orders WHERE id = ? FOR UPDATE',
+        'SELECT id, user_id, payment_status, order_status, product_id, quantity, discount_amount, coupon_id, coupon_code FROM orders WHERE id = ? FOR UPDATE',
         [Number(existing.id)]
       );
 
@@ -429,6 +481,18 @@ export class OrderRepository {
              WHERE c.user_id = ? AND c.status = 'active'`,
             [lockedOrder.user_id]
           );
+        }
+
+        // Record coupon usage ONLY on first transition to Paid inside this same transaction
+        const discountApplied = Number(lockedOrder.discount_amount || 0);
+        const couponId = lockedOrder.coupon_id ? Number(lockedOrder.coupon_id) : null;
+        if (couponId && couponId > 0) {
+          await CouponRepository.recordUsageInTransaction(connection, {
+            couponId,
+            userId: lockedOrder.user_id ? Number(lockedOrder.user_id) : null,
+            orderId: Number(lockedOrder.id),
+            discountApplied
+          });
         }
       }
 

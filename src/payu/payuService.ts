@@ -5,6 +5,7 @@ import { CartIdentity } from '../repositories/cartRepository';
 import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
 import { OrderService } from '../services/orderService';
+import { CouponService } from '../services/couponService';
 import { Order } from '../types';
 import { getPayuPaymentLinksConfig, getPayuWebhookConfig, PayuPaymentLinksConfig } from './payuConfig';
 import { verifyPayuWebhookHash, PayuWebhookHashFields } from './payuHash';
@@ -170,6 +171,21 @@ export class PayuService {
       const payStatus = String(existing.payment_status || '').trim().toLowerCase();
       if (payStatus === 'paid' || payStatus === 'captured') {
         throw createServiceError('This order has already been paid.', 409, 'PAYU_ORDER_ALREADY_PAID');
+      }
+      // On payment retry, revalidate any applied coupon before issuing a new PayU link
+      if (existing.coupon_code) {
+        const revalidated = await CouponService.validateCouponForSubtotal({
+          couponCode: existing.coupon_code,
+          subtotal: Number(existing.subtotal || 0),
+          userId: numUserId
+        });
+        if (Math.abs(revalidated.final_payable_amount - Number(existing.total_price)) > 0.01) {
+          throw createServiceError(
+            'The discount on this order is no longer valid for the original amount. Please place a new order.',
+            409,
+            'PAYU_COUPON_MISMATCH'
+          );
+        }
       }
       order = existing;
     } else {

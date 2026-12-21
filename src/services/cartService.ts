@@ -10,8 +10,8 @@ export class CartService {
    * Recalculate and return full cart summary from MySQL
    */
   public static async getCartSummaryAsync(identity: CartIdentity = { guestSessionId: 'guest-default' }): Promise<CartSummary> {
-    const cartId = await CartRepository.findOrCreateActiveCart(identity);
-    const items = await CartRepository.getCartItems(cartId);
+    const cartId = await CartRepository.findActiveCart(identity);
+    const items = cartId === null ? [] : await CartRepository.getCartItems(cartId);
 
     let subtotal = 0;
     let totalItems = 0;

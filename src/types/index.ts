@@ -172,6 +172,9 @@ export interface Order {
   total_quantity: number;
   subtotal: number;
   shipping_fee: number;
+  discount_amount?: number;
+  coupon_id?: number;
+  coupon_code?: string;
   total_price: number;
   order_status: 'Pending' | 'Processing' | 'Dispatched' | 'Delivered' | 'Cancelled' | string;
   payment_status: 'Pending' | 'Paid' | 'Failed' | string;

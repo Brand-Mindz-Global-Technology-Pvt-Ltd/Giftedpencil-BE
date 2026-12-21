@@ -25,6 +25,8 @@ import adminSettingsRoutes from './routes/adminSettingsRoutes';
 import publicPolicyRoutes from './routes/publicPolicyRoutes';
 import reviewRoutes from './routes/reviewRoutes';
 import adminReviewRoutes from './routes/adminReviewRoutes';
+import couponRoutes from './routes/couponRoutes';
+import adminCouponRoutes from './routes/adminCouponRoutes';
 import { ProductController } from './controllers/productController';
 import helmet from 'helmet';
 import { safeRequestLogger } from './middleware/loggingMiddleware';
@@ -284,6 +286,11 @@ app.use('/banner', adminBannerRoutes); // Direct alias for legacy frontend /bann
 // Admin Settings routes
 app.use('/api/admin/settings', adminSettingsRoutes);
 app.use('/settings', adminSettingsRoutes); // Direct alias for frontend /settings/* calls
+
+// Customer & Admin Coupon routes
+app.use('/api/coupons', couponRoutes);
+app.use('/api/admin/coupons', adminCouponRoutes);
+app.use('/admin/coupons', adminCouponRoutes);
 
 // Customer & Admin Product Reviews routes
 app.use('/api/reviews', reviewRoutes);

@@ -4,6 +4,7 @@ import { ProductRepository } from '../repositories/productRepository';
 import { CartRepository, CartIdentity } from '../repositories/cartRepository';
 import { AddressRepository } from '../repositories/addressRepository';
 import { OrderRepository } from '../repositories/orderRepository';
+import { CouponService } from './couponService';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
 import { OrderValidator } from '../validators/orderValidator';
 
@@ -231,8 +232,31 @@ export class OrderService {
     }
 
     subtotal = parseFloat(subtotal.toFixed(2));
-    const shippingFee = subtotal >= 499 ? 0.0 : 50.0;
-    const grandTotal = parseFloat((subtotal + shippingFee).toFixed(2));
+    let shippingFee = subtotal >= 499 ? 0.0 : 50.0;
+    let discountAmount = 0;
+    let grandTotal = parseFloat((subtotal + shippingFee).toFixed(2));
+    let appliedCouponId: number | undefined = undefined;
+    let appliedCouponCode: string | undefined = undefined;
+
+    const rawCouponCode =
+      typeof input.coupon_code === 'string'
+        ? input.coupon_code.trim()
+        : typeof input.couponCode === 'string'
+          ? input.couponCode.trim()
+          : '';
+
+    if (rawCouponCode) {
+      const couponResult = await CouponService.validateCouponForSubtotal({
+        couponCode: rawCouponCode,
+        subtotal,
+        userId: numUserId > 0 ? numUserId : null
+      });
+      appliedCouponId = couponResult.coupon_id;
+      appliedCouponCode = couponResult.coupon_code;
+      discountAmount = couponResult.discount_amount;
+      shippingFee = couponResult.shipping_fee;
+      grandTotal = couponResult.final_payable_amount;
+    }
 
     // 3. Resolve address snapshot asynchronously from MySQL AddressRepository
     let deliverySnapshot: DeliveryAddressSnapshot;
@@ -284,7 +308,9 @@ export class OrderService {
         delivery_address_snapshot: deliverySnapshot,
         subtotal,
         shipping_fee: shippingFee,
-        discount_amount: 0,
+        discount_amount: discountAmount,
+        coupon_id: appliedCouponId || null,
+        coupon_code: appliedCouponCode || null,
         total_price: grandTotal,
         order_status: 'Pending',
         payment_status: 'Pending',

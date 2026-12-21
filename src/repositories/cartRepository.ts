@@ -8,6 +8,35 @@ export interface CartIdentity {
 
 export class CartRepository {
   /**
+   * Find an existing active cart without creating one.
+   * Used by read-only cart summary requests.
+   */
+  public static async findActiveCart(identity: CartIdentity): Promise<number | null> {
+    const conn = await pool.getConnection();
+    try {
+      if (identity.userId && identity.userId > 0) {
+        const [userCartRows] = await conn.query<any[]>(
+          'SELECT id FROM carts WHERE user_id = ? AND status = "active" LIMIT 1',
+          [identity.userId]
+        );
+        if (userCartRows.length > 0) {
+          return Number(userCartRows[0].id);
+        }
+      }
+
+      const guestSession =
+        identity.guestSessionId || (identity.userId ? 'user-' + identity.userId : 'guest-default');
+      const [guestCartRows] = await conn.query<any[]>(
+        'SELECT id FROM carts WHERE guest_session_id = ? AND status = "active" LIMIT 1',
+        [guestSession]
+      );
+      return guestCartRows.length > 0 ? Number(guestCartRows[0].id) : null;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
    * Find or create active cart for a user or guest session
    * Thread-safe with Option A unique constraint handling
    */
