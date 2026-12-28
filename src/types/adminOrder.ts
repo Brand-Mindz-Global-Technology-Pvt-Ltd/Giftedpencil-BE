@@ -57,6 +57,12 @@ export interface AdminOrderModel {
   shipping: number;
   totalAmount: number;
   cancelReason?: string | null;
+  courierName?: string | null;
+  trackingNumber?: string | null;
+  trackingUrl?: string | null;
+  estimatedDeliveryDate?: string | null;
+  dispatchedAt?: string | null;
+  deliveredAt?: string | null;
 }
 
 export interface AdminOrdersListResult {

@@ -1,15 +1,21 @@
 import express, { Application, Request, Response } from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
+import './config/env';
 import pool, { testConnection } from './config/db';
 import productRoutes from './routes/productRoutes';
 import cartRoutes from './routes/cartRoutes';
 import addressRoutes from './routes/addressRoutes';
 import paymentRoutes from './routes/paymentRoutes';
+import adminInvoiceRoutes from './routes/adminInvoiceRoutes';
 import payuRoutes from './payu/payuRoutes';
 import profileRoutes from './routes/profileRoutes';
 import orderRoutes from './routes/orderRoutes';
 import shippingRoutes from './routes/shippingRoutes';
+import adminShippingRoutes from './routes/adminShippingRoutes';
+import returnRoutes from './routes/returnRoutes';
+import refundRoutes from './routes/refundRoutes';
+import adminReturnRoutes from './routes/adminReturnRoutes';
+import adminRefundRoutes from './routes/adminRefundRoutes';
 import authRoutes from './routes/authRoutes';
 import wishlistRoutes from './routes/wishlistRoutes';
 import contactRoutes from './routes/contactRoutes';
@@ -17,6 +23,7 @@ import adminAuthRoutes from './routes/adminAuthRoutes';
 import adminDashboardRoutes from './routes/adminDashboardRoutes';
 import adminProductRoutes from './routes/adminProductRoutes';
 import adminOrderRoutes from './routes/adminOrderRoutes';
+import adminAccountRoutes from './routes/adminAccountRoutes';
 import adminCustomerRoutes from './routes/adminCustomerRoutes';
 import adminContactRoutes from './routes/adminContactRoutes';
 import adminInventoryRoutes from './routes/adminInventoryRoutes';
@@ -34,8 +41,6 @@ import { centralizedErrorHandler } from './middleware/errorHandlerMiddleware';
 import { apiRateLimiter } from './middleware/rateLimitMiddleware';
 import { adminAuthMiddleware, requireAdminRole } from './middleware/adminAuthMiddleware';
 import path from 'path';
-
-dotenv.config();
 
 const app: Application = express();
 
@@ -85,7 +90,7 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Session-Id']
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Session-Id', 'Idempotency-Key']
   })
 );
 
@@ -243,6 +248,9 @@ app.use('/api/product', productRoutes); // alias for singular /api/product
 // Existing backward-compatibility routes
 app.use('/api/orders', orderRoutes);
 app.use('/api/shipping', shippingRoutes);
+app.use('/api/admin/shipping', adminShippingRoutes);
+app.use('/api/returns', returnRoutes);
+app.use('/api/refunds', refundRoutes);
 
 // Admin Authentication routes
 app.use('/api/admin/auth', adminAuthRoutes);
@@ -257,8 +265,12 @@ app.use('/dashboard', adminDashboardRoutes); // Direct alias for frontend admin 
 app.use('/api/admin/products', adminProductRoutes);
 app.use('/products', adminProductRoutes); // Direct alias for frontend admin /products/* calls
 
-// Admin Orders routes
+// Admin Orders & Account routes
 app.use('/api/admin/orders', adminOrderRoutes);
+app.use('/api/admin/returns', adminReturnRoutes);
+app.use('/api/admin/refunds', adminRefundRoutes);
+app.use('/api/admin/invoices', adminInvoiceRoutes);
+app.use('/api/admin/accounts', adminAccountRoutes);
 app.use('/admin/orders', adminOrderRoutes); // Direct alias for frontend admin /admin/orders calls
 
 // Admin Customers routes

@@ -83,7 +83,7 @@ export class AdminSettingsController {
     try {
       const adminId = resolveAuthorizedSettingsKey(req, res);
       if (!adminId) return;
-      const { companyName, email, phone, address } = req.body;
+      const { companyName, email, phone, address, state, gstin, tax_enabled, bankDetails } = req.body;
 
       let logoUrl: string | undefined = undefined;
       if (req.file) {
@@ -95,6 +95,25 @@ export class AdminSettingsController {
       if (email !== undefined) updatePayload.email = email;
       if (phone !== undefined) updatePayload.phone = phone;
       if (address !== undefined) updatePayload.address = address;
+      if (gstin !== undefined) updatePayload.gstin = String(gstin).trim();
+      if (state !== undefined) updatePayload.state = String(state).trim();
+      if (bankDetails !== undefined) {
+        try {
+          const parsed = typeof bankDetails === 'string' ? JSON.parse(bankDetails) : bankDetails;
+          if (parsed && typeof parsed === 'object') {
+            updatePayload.bankDetails = {
+              bankName: String(parsed.bankName || '').trim(),
+              accountName: String(parsed.accountName || '').trim(),
+              accountNumber: String(parsed.accountNumber || '').trim(),
+              ifsc: String(parsed.ifsc || '').trim().toUpperCase(),
+              branch: String(parsed.branch || '').trim(),
+            };
+          }
+        } catch {
+          // Ignore malformed bankDetails JSON
+        }
+      }
+      if (tax_enabled !== undefined) updatePayload.tax_enabled = typeof tax_enabled === 'string' ? tax_enabled.toLowerCase() === 'true' : Boolean(tax_enabled);
       if (logoUrl !== undefined) updatePayload.logo = logoUrl;
 
       const saved = AdminSettingsRepository.saveCompany(adminId, updatePayload);

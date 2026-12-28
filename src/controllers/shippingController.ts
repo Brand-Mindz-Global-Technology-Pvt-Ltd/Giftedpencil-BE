@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 
 const indianPincodeRegex = /^[1-9][0-9]{5}$/;
 
@@ -35,8 +36,8 @@ export const checkPincodeServiceability = async (req: Request, res: Response): P
       pincode: trimmed,
       delivery_type: 'Standard Pan-India Delivery',
       estimated_delivery_days: '4-7 business days',
-      shipping_fee: 0.00,
-      message: 'Standard delivery available. Free Shipping applied!',
+      shipping_fee: ONLINE_SHIPPING_FEE,
+      message: 'Standard delivery available. Flat shipping fee applied.',
       note: 'Postal PIN code format verified.'
     });
   } catch (error: any) {

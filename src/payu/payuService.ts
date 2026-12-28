@@ -6,9 +6,10 @@ import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
 import { OrderService } from '../services/orderService';
 import { CouponService } from '../services/couponService';
-import { Order } from '../types';
+import { OrderItem } from '../types';
 import { getPayuPaymentLinksConfig, getPayuWebhookConfig, PayuPaymentLinksConfig } from './payuConfig';
 import { verifyPayuWebhookHash, PayuWebhookHashFields } from './payuHash';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 import {
   formatPayuInvoiceNumber,
   PayuLinkTransactionOutcome,
@@ -17,6 +18,8 @@ import {
 } from './payuPaymentLinksClient';
 
 const MAX_INVOICE_LENGTH = 25;
+
+type PreparedCheckoutSnapshot = Awaited<ReturnType<typeof OrderService.prepareCheckoutOrder>>;
 
 function createServiceError(message: string, statusCode: number, code: string): Error & {
   statusCode: number;
@@ -43,46 +46,59 @@ function sanitizeText(raw: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
-function buildDescription(order: Order): string {
-  const items = order.items || [];
-  if (items.length === 0) return 'The Gifted Pencil Order';
+function buildDescription(items: OrderItem[]): string {
+  if (!items || items.length === 0) return 'The Gifted Pencil Order';
   const first = sanitizeText(items[0].product_name || 'The Gifted Pencil', 80);
   if (items.length === 1) return first || 'The Gifted Pencil Order';
   return `${first} + ${items.length - 1} more`.slice(0, 100);
 }
 
+function parseRawResponse(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof raw === 'object' ? (raw as Record<string, any>) : {};
+}
+
 function buildPaymentLinkPayload(
   config: PayuPaymentLinksConfig,
-  order: Order,
+  snapshot: PreparedCheckoutSnapshot,
   customerEmail: string,
   invoiceNumber: string
 ): PayuPaymentLinkRequest {
-  const amount = Number(Number(order.total_price).toFixed(2));
+  const od = snapshot.orderData;
+  const amount = Number(Number(od.total_price).toFixed(2));
   if (!Number.isFinite(amount) || amount <= 0) {
     throw createServiceError('Order amount must be greater than zero.', 400, 'PAYU_INVALID_AMOUNT');
   }
 
-  const customerName = sanitizeText(order.customer_name || '', 120);
+  const customerName = sanitizeText(od.customer_name || '', 120);
   if (customerName.length < 2) {
     throw createServiceError('Valid customer name is required for PayU payment.', 400, 'PAYU_INVALID_NAME');
   }
 
-  const cleanPhone = String(order.phone || '').replace(/[\s-]/g, '').slice(-10);
+  const cleanPhone = String(od.phone || '').replace(/[\s-]/g, '').slice(-10);
   if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
     throw createServiceError('Valid 10-digit Indian mobile number is required.', 400, 'PAYU_INVALID_PHONE');
   }
 
-  const cleanEmail = String(customerEmail || order.email || '').trim().toLowerCase();
+  const cleanEmail = String(customerEmail || od.email || '').trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     throw createServiceError('Valid email address is required for PayU payment.', 400, 'PAYU_INVALID_EMAIL');
   }
 
   const resultUrl = new URL('/payment-result', config.frontendBaseUrl);
-  resultUrl.searchParams.set('order_reference', order.order_reference);
+  resultUrl.searchParams.set('order_reference', od.order_reference);
 
   return {
     subAmount: amount,
-    description: buildDescription(order),
+    description: buildDescription(snapshot.items),
     source: 'API',
     invoiceNumber: formatPayuInvoiceNumber(invoiceNumber),
     currency: 'INR',
@@ -138,8 +154,10 @@ export interface PayuVerifyResult {
 export class PayuService {
   /**
    * Step 4-5 of customer flow:
-   * Creates or reuses an eligible Pending order for the authenticated customer,
+   * Validates checkout data without inserting into `orders`,
+   * creates a PENDING `payments` row containing the validated checkout snapshot,
    * requests a PayU Payment Link, and returns the hosted PayU paymentUrl.
+   * On retry (`order_reference` provided), creates a fresh payment attempt from the preserved snapshot.
    */
   public static async initiatePayment(
     input: any,
@@ -160,26 +178,82 @@ export class PayuService {
       throw createServiceError('Authentication is required to initiate payment.', 401, 'PAYU_AUTH_REQUIRED');
     }
 
-    let order: Order;
+    let snapshot: PreparedCheckoutSnapshot;
     const requestedOrderRef = typeof input?.order_reference === 'string' ? input.order_reference.trim() : '';
 
     if (requestedOrderRef) {
-      const existing = await OrderRepository.findByReference(requestedOrderRef);
-      if (!existing || OrderRepository.parseNumericId(existing.user_id || 0) !== numUserId) {
-        throw createServiceError('Order not found.', 404, 'PAYU_ORDER_NOT_FOUND');
+      const existingOrder = await OrderRepository.findByReference(requestedOrderRef);
+      if (existingOrder) {
+        if (OrderRepository.parseNumericId(existingOrder.user_id || 0) !== numUserId) {
+          throw createServiceError('Order not found.', 404, 'PAYU_ORDER_NOT_FOUND');
+        }
+        const payStatus = String(existingOrder.payment_status || '').trim().toLowerCase();
+        if (payStatus === 'paid' || payStatus === 'captured') {
+          throw createServiceError('This order has already been paid.', 409, 'PAYU_ORDER_ALREADY_PAID');
+        }
       }
-      const payStatus = String(existing.payment_status || '').trim().toLowerCase();
-      if (payStatus === 'paid' || payStatus === 'captured') {
-        throw createServiceError('This order has already been paid.', 409, 'PAYU_ORDER_ALREADY_PAID');
+
+      const [payRows] = await pool.query<RowDataPacket[]>(
+        `SELECT * FROM payments
+         WHERE order_reference = ? AND gateway_name = 'PAYU'
+         ORDER BY id DESC LIMIT 1`,
+        [requestedOrderRef]
+      );
+
+      if (payRows.length === 0 || Number(payRows[0].user_id || 0) !== numUserId) {
+        throw createServiceError('Payment attempt not found for retry.', 404, 'PAYU_ORDER_NOT_FOUND');
       }
-      // On payment retry, revalidate any applied coupon before issuing a new PayU link
-      if (existing.coupon_code) {
+
+      const rawParsed = parseRawResponse(payRows[0].raw_response);
+      if (rawParsed.checkout_snapshot?.orderData) {
+        snapshot = rawParsed.checkout_snapshot as PreparedCheckoutSnapshot;
+      } else if (existingOrder) {
+        snapshot = {
+          orderData: {
+            order_reference: existingOrder.order_reference,
+            user_id: numUserId,
+            customer_name: existingOrder.customer_name,
+            phone: existingOrder.phone,
+            email: existingOrder.email || userEmail,
+            address: existingOrder.address,
+            city: existingOrder.delivery_address?.city || '',
+            state: existingOrder.delivery_address?.state || '',
+            pincode: existingOrder.delivery_address?.pincode || '',
+            delivery_address_snapshot: existingOrder.delivery_address || {
+              customer_name: existingOrder.customer_name,
+              phone: existingOrder.phone,
+              email: existingOrder.email || userEmail,
+              house_details: existingOrder.address,
+              street_area: '',
+              city: '',
+              state: '',
+              pincode: '',
+              addressLine: existingOrder.address
+            },
+            subtotal: Number(existingOrder.subtotal || existingOrder.total_price),
+            shipping_fee: ONLINE_SHIPPING_FEE,
+            discount_amount: Number(existingOrder.discount_amount || 0),
+            coupon_id: existingOrder.coupon_id || null,
+            coupon_code: existingOrder.coupon_code || null,
+            total_price: Number((Number(existingOrder.subtotal || existingOrder.total_price) - Number(existingOrder.discount_amount || 0) + ONLINE_SHIPPING_FEE).toFixed(2)),
+            order_status: 'Pending',
+            payment_status: 'Pending',
+            payment_method: 'PAYU'
+          },
+          items: existingOrder.items || []
+        };
+      } else {
+        throw createServiceError('Checkout snapshot missing for retry. Please start from cart.', 409, 'PAYU_RETRY_UNAVAILABLE');
+      }
+
+      // Revalidate coupon on retry before issuing a new PayU link
+      if (snapshot.orderData.coupon_code) {
         const revalidated = await CouponService.validateCouponForSubtotal({
-          couponCode: existing.coupon_code,
-          subtotal: Number(existing.subtotal || 0),
+          couponCode: snapshot.orderData.coupon_code,
+          subtotal: Number(snapshot.orderData.subtotal || 0),
           userId: numUserId
         });
-        if (Math.abs(revalidated.final_payable_amount - Number(existing.total_price)) > 0.01) {
+        if (Math.abs(revalidated.final_payable_amount - Number(snapshot.orderData.total_price)) > 0.01) {
           throw createServiceError(
             'The discount on this order is no longer valid for the original amount. Please place a new order.',
             409,
@@ -187,23 +261,26 @@ export class PayuService {
           );
         }
       }
-      order = existing;
     } else {
-      const created = await OrderService.checkoutOrder(
+      snapshot = await OrderService.prepareCheckoutOrder(
         { ...input, payment_method: 'PAYU', email: input?.email || userEmail },
         userId,
         cartIdentity
       );
-      order = created.order;
     }
 
     const invoiceNumber = generateAlphanumericInvoiceNumber();
-    const linkRequest = buildPaymentLinkPayload(config, order, userEmail, invoiceNumber);
+    const linkRequest = buildPaymentLinkPayload(config, snapshot, userEmail, invoiceNumber);
+    const initialRawResponse = {
+      checkout_snapshot: snapshot,
+      payment_link_invoice_number: linkRequest.invoiceNumber,
+      payu_environment: config.environment
+    };
 
     await PaymentRepository.createPayment({
       transaction_id: linkRequest.invoiceNumber,
-      order_id: Number(order.id),
-      order_reference: order.order_reference,
+      order_id: null,
+      order_reference: snapshot.orderData.order_reference,
       user_id: numUserId,
       gateway_name: 'PAYU',
       gateway_order_id: linkRequest.invoiceNumber,
@@ -212,10 +289,7 @@ export class PayuService {
       currency: 'INR',
       payment_status: 'PENDING',
       is_simulation: false,
-      raw_response: {
-        payment_link_invoice_number: linkRequest.invoiceNumber,
-        payu_environment: config.environment
-      }
+      raw_response: initialRawResponse
     });
 
     try {
@@ -227,16 +301,16 @@ export class PayuService {
          WHERE transaction_id = ? AND gateway_name = 'PAYU'`,
         [
           JSON.stringify({
+            ...initialRawResponse,
             payment_link_invoice_number: createdLink.invoiceNumber,
-            payment_link_url: createdLink.paymentLink,
-            payu_environment: config.environment
+            payment_link_url: createdLink.paymentLink
           }),
           linkRequest.invoiceNumber
         ]
       );
 
       return {
-        order_reference: order.order_reference,
+        order_reference: snapshot.orderData.order_reference,
         txnid: createdLink.invoiceNumber,
         amount: createdLink.totalAmount,
         currency: 'INR',
@@ -251,7 +325,6 @@ export class PayuService {
            WHERE transaction_id = ? AND gateway_name = 'PAYU' AND payment_status = 'PENDING'`,
           [linkRequest.invoiceNumber]
         );
-        await OrderRepository.updatePaymentStatus(order.order_reference, 'Failed', undefined, 'Cancelled');
       }
       throw error;
     }
@@ -276,22 +349,24 @@ export class PayuService {
       throw createServiceError('Authentication is required.', 401, 'PAYU_AUTH_REQUIRED');
     }
 
-    const order = await OrderRepository.findByReference(cleanRef);
-    if (!order || OrderRepository.parseNumericId(order.user_id || 0) !== numUserId) {
-      throw createServiceError('Order not found.', 404, 'PAYU_ORDER_NOT_FOUND');
-    }
-
-    const currentPayStatus = String(order.payment_status || '').trim().toLowerCase();
-    if (currentPayStatus === 'paid' || currentPayStatus === 'captured') {
-      return {
-        status: 'PAID',
-        order_reference: order.order_reference,
-        order_status: order.order_status,
-        payment_status: order.payment_status,
-        amount: Number(order.total_price),
-        transaction_id: order.payment_id,
-        message: 'Payment already verified.'
-      };
+    // Fast idempotent return if the paid order already exists
+    const existingOrder = await OrderRepository.findByReference(cleanRef);
+    if (existingOrder) {
+      if (OrderRepository.parseNumericId(existingOrder.user_id || 0) !== numUserId) {
+        throw createServiceError('Order not found.', 404, 'PAYU_ORDER_NOT_FOUND');
+      }
+      const currentPayStatus = String(existingOrder.payment_status || '').trim().toLowerCase();
+      if (currentPayStatus === 'paid' || currentPayStatus === 'captured') {
+        return {
+          status: 'PAID',
+          order_reference: existingOrder.order_reference,
+          order_status: existingOrder.order_status,
+          payment_status: existingOrder.payment_status,
+          amount: Number(existingOrder.total_price),
+          transaction_id: existingOrder.payment_id,
+          message: 'Payment already verified.'
+        };
+      }
     }
 
     const [payRows] = await pool.query<RowDataPacket[]>(
@@ -301,7 +376,7 @@ export class PayuService {
       [cleanRef]
     );
 
-    if (payRows.length === 0) {
+    if (payRows.length === 0 || Number(payRows[0].user_id || 0) !== numUserId) {
       throw createServiceError('No PayU payment attempt found for this order.', 404, 'PAYU_PAYMENT_NOT_FOUND');
     }
 
@@ -309,83 +384,99 @@ export class PayuService {
     const invoiceNumber = String(latestPayment.gateway_order_id || latestPayment.transaction_id || '').trim();
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
       invoiceNumber,
-      Number(order.total_price)
+      Number(latestPayment.amount)
     );
 
-    return this.applyVerifiedOutcome(order, String(latestPayment.transaction_id), outcome);
+    return this.applyVerifiedOutcome(latestPayment, outcome);
   }
 
   /**
    * Idempotent state transition based on authoritative PayU outcome.
+   * Inserts into `orders` and `order_items` ONLY when `outcome.status === 'SUCCESS'`.
    */
   public static async applyVerifiedOutcome(
-    order: Order,
-    paymentTxnId: string,
+    paymentRow: RowDataPacket | Record<string, any>,
     outcome: PayuLinkTransactionOutcome
   ): Promise<PayuVerifyResult> {
+    const orderReference = String(paymentRow.order_reference || '').trim();
+    const paymentTxnId = String(paymentRow.transaction_id || '').trim();
+    const amount = Number(paymentRow.amount || 0);
+
     if (outcome.status === 'PENDING') {
       return {
         status: 'PENDING',
-        order_reference: order.order_reference,
-        order_status: order.order_status,
-        payment_status: order.payment_status,
-        amount: Number(order.total_price),
+        order_reference: orderReference,
+        order_status: 'Pending',
+        payment_status: String(paymentRow.payment_status || 'PENDING'),
+        amount,
         message: outcome.message
       };
     }
 
     if (outcome.status === 'SUCCESS') {
-      const updatedOrder = await OrderRepository.updatePaymentStatus(
-        order.order_reference,
-        'Paid',
-        outcome.transactionId,
-        'Processing'
-      );
+      const rawParsed = parseRawResponse(paymentRow.raw_response);
+      const snapshot = rawParsed.checkout_snapshot as PreparedCheckoutSnapshot | undefined;
 
-      await pool.query(
-        `UPDATE payments
-         SET payment_status = 'SUCCESS',
-             gateway_payment_id = COALESCE(?, gateway_payment_id),
-             verified_at = CURRENT_TIMESTAMP,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE transaction_id = ? AND gateway_name = 'PAYU' AND payment_status <> 'SUCCESS'`,
-        [outcome.transactionId, paymentTxnId]
-      );
+      let finalizedOrder;
+      if (snapshot?.orderData) {
+        const res = await OrderRepository.finalizePaidPayuOrderFromPayment({
+          paymentRowId: Number(paymentRow.id),
+          orderReference,
+          gatewayPaymentId: outcome.transactionId,
+          snapshot
+        });
+        finalizedOrder = res.order;
+      } else {
+        // Legacy fallback only if an existing pre-migration Pending order row exists
+        finalizedOrder = await OrderRepository.updatePaymentStatus(
+          orderReference,
+          'Paid',
+          outcome.transactionId,
+          'Processing'
+        );
+        await pool.query(
+          `UPDATE payments
+           SET order_id = COALESCE(?, order_id),
+               payment_status = 'SUCCESS',
+               gateway_payment_id = COALESCE(?, gateway_payment_id),
+               verified_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND payment_status <> 'SUCCESS'`,
+          [finalizedOrder?.id ? Number(finalizedOrder.id) : null, outcome.transactionId, paymentRow.id]
+        );
+      }
+
+      if (!finalizedOrder) {
+        throw createServiceError('Unable to finalize order after payment verification.', 500, 'PAYU_FINALIZE_FAILED');
+      }
 
       return {
         status: 'PAID',
-        order_reference: order.order_reference,
-        order_status: updatedOrder?.order_status || 'Processing',
-        payment_status: updatedOrder?.payment_status || 'Paid',
-        amount: Number(order.total_price),
+        order_reference: finalizedOrder.order_reference,
+        order_status: finalizedOrder.order_status,
+        payment_status: finalizedOrder.payment_status,
+        amount: Number(finalizedOrder.total_price),
         transaction_id: outcome.transactionId,
         message: 'Payment verified and order confirmed.'
       };
     }
 
-    // Terminal failure: mark order Failed/Cancelled without deducting stock or clearing cart
-    const failedOrder = await OrderRepository.updatePaymentStatus(
-      order.order_reference,
-      'Failed',
-      outcome.transactionId,
-      'Cancelled'
-    );
-
+    // Terminal failure: mark ONLY `payments` as FAILED; never insert into `orders`
     await pool.query(
       `UPDATE payments
        SET payment_status = 'FAILED',
            gateway_payment_id = COALESCE(?, gateway_payment_id),
            updated_at = CURRENT_TIMESTAMP
-       WHERE transaction_id = ? AND gateway_name = 'PAYU' AND payment_status = 'PENDING'`,
-      [outcome.transactionId, paymentTxnId]
+       WHERE id = ? AND payment_status = 'PENDING'`,
+      [outcome.transactionId, paymentRow.id]
     );
 
     return {
       status: 'FAILED',
-      order_reference: order.order_reference,
-      order_status: failedOrder?.order_status || 'Cancelled',
-      payment_status: failedOrder?.payment_status || 'Failed',
-      amount: Number(order.total_price),
+      order_reference: orderReference,
+      order_status: 'Cancelled',
+      payment_status: 'FAILED',
+      amount,
       transaction_id: outcome.transactionId,
       message: outcome.message
     };
@@ -421,22 +512,16 @@ export class PayuService {
       return { verified: true, processed: false };
     }
 
-    const orderRef = String(payment.raw.order_reference || '').trim();
-    const order = await OrderRepository.findByReference(orderRef);
-    if (!order) {
-      return { verified: true, processed: false };
-    }
-
-    if (String(order.payment_status || '').trim().toLowerCase() === 'paid') {
+    if (payment.raw.order_id && String(payment.raw.payment_status || '').toUpperCase() === 'SUCCESS') {
       return { verified: true, processed: true, status: 'PAID' };
     }
 
     const invoiceNumber = String(payment.raw.gateway_order_id || txnid).trim();
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
       invoiceNumber,
-      Number(order.total_price)
+      Number(payment.raw.amount)
     );
-    const result = await this.applyVerifiedOutcome(order, txnid, outcome);
+    const result = await this.applyVerifiedOutcome(payment.raw, outcome);
     return { verified: true, processed: true, status: result.status };
   }
 }

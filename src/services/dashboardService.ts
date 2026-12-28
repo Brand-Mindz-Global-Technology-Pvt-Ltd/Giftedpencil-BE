@@ -40,7 +40,7 @@ export class DashboardService {
       totalCustomers: customerStats.total,
       totalSales: salesStats.total,
       grossSales: salesStats.grossSales,
-      salesDefinition: "Orders where payment_status = 'Paid' or order_status IN ('Processing', 'Shipped', 'Delivered')",
+      salesDefinition: "Orders where payment_status IN ('Paid', 'Captured') and order_status != 'Cancelled'",
       sales: {
         total: salesStats.total,
         today: salesStats.today,

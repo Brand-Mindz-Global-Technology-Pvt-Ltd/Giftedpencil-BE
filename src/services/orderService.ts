@@ -7,6 +7,7 @@ import { OrderRepository } from '../repositories/orderRepository';
 import { CouponService } from './couponService';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
 import { OrderValidator } from '../validators/orderValidator';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 
 function generateOrderReference(): string {
   const timestamp = Date.now().toString().slice(-6);
@@ -92,7 +93,7 @@ export class OrderService {
     // Server-side price calculation (consistent with cart/checkout shipping rule)
     const unitPrice = product.price;
     const totalPrice = parseFloat((unitPrice * quantity).toFixed(2));
-    const shippingFee = totalPrice >= 499 ? 0.0 : 50.0;
+    const shippingFee = ONLINE_SHIPPING_FEE;
     const finalAmount = parseFloat((totalPrice + shippingFee).toFixed(2));
 
     const orderRef = generateOrderReference();
@@ -142,13 +143,37 @@ export class OrderService {
   }
 
   /**
-   * Create an order from Cart or explicit checkout items
+   * Validate cart/items, stock, address, and coupon without inserting into `orders`.
+   * Used by PayU initiation to store a verified checkout snapshot until payment succeeds.
    */
-  public static async checkoutOrder(
+  public static async prepareCheckoutOrder(
     input: any,
     userId?: string,
     cartIdentity?: CartIdentity
-  ): Promise<{ success: boolean; order: Order }> {
+  ): Promise<{
+    orderData: {
+      order_reference: string;
+      user_id: number | null;
+      customer_name: string;
+      phone: string;
+      email: string;
+      address: string;
+      city: string;
+      state: string;
+      pincode: string;
+      delivery_address_snapshot: DeliveryAddressSnapshot;
+      subtotal: number;
+      shipping_fee: number;
+      discount_amount: number;
+      coupon_id: number | null;
+      coupon_code: string | null;
+      total_price: number;
+      order_status: string;
+      payment_status: string;
+      payment_method: string;
+    };
+    items: OrderItem[];
+  }> {
     const validation = OrderValidator.validateCheckoutOrder(input);
     if (!validation.isValid) {
       const err: any = new Error('Checkout validation failed');
@@ -232,7 +257,7 @@ export class OrderService {
     }
 
     subtotal = parseFloat(subtotal.toFixed(2));
-    let shippingFee = subtotal >= 499 ? 0.0 : 50.0;
+    let shippingFee = subtotal > 0 ? ONLINE_SHIPPING_FEE : 0.0;
     let discountAmount = 0;
     let grandTotal = parseFloat((subtotal + shippingFee).toFixed(2));
     let appliedCouponId: number | undefined = undefined;
@@ -254,7 +279,7 @@ export class OrderService {
       appliedCouponId = couponResult.coupon_id;
       appliedCouponCode = couponResult.coupon_code;
       discountAmount = couponResult.discount_amount;
-      shippingFee = couponResult.shipping_fee;
+      shippingFee = ONLINE_SHIPPING_FEE;
       grandTotal = couponResult.final_payable_amount;
     }
 
@@ -290,15 +315,13 @@ export class OrderService {
 
     const orderRef = generateOrderReference();
 
-    // 4. Create pending order and order items in MySQL inside a single transaction
-    //    (Stock deduction and cart clearing occur only after verified payment success)
-    const savedOrder = await OrderRepository.createOrderWithItems(
-      {
+    return {
+      orderData: {
         order_reference: orderRef,
         user_id: numUserId > 0 ? numUserId : null,
         customer_name: deliverySnapshot.customer_name,
         phone: deliverySnapshot.phone,
-        email: deliverySnapshot.email,
+        email: deliverySnapshot.email || '',
         address: deliverySnapshot.street_area
           ? `${deliverySnapshot.house_details}, ${deliverySnapshot.street_area}`
           : deliverySnapshot.house_details,
@@ -316,7 +339,25 @@ export class OrderService {
         payment_status: 'Pending',
         payment_method: input.payment_method || 'Online'
       },
-      verifiedItems
+      items: verifiedItems
+    };
+  }
+
+  /**
+   * Multi-item checkout from Cart or Items payload
+   */
+  public static async checkoutOrder(
+    input: any,
+    userId?: string,
+    cartIdentity?: CartIdentity
+  ): Promise<{ success: boolean; order: Order }> {
+    const prepared = await this.prepareCheckoutOrder(input, userId, cartIdentity);
+
+    // Create pending order and order items in MySQL inside a single transaction
+    // (Stock deduction and cart clearing occur only after verified payment success)
+    const savedOrder = await OrderRepository.createOrderWithItems(
+      prepared.orderData,
+      prepared.items
     );
 
     return {

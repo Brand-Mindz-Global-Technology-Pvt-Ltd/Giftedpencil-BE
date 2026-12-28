@@ -3,6 +3,7 @@ import { CouponValidator, NormalizedCouponPayload } from '../validators/couponVa
 import { CartService } from './cartService';
 import { CartIdentity } from '../repositories/cartRepository';
 import { ProductRepository } from '../repositories/productRepository';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 
 export interface CouponCalculationResult {
   valid: boolean;
@@ -20,9 +21,6 @@ export interface CouponCalculationResult {
 }
 
 export class CouponService {
-  public static readonly FREE_SHIPPING_THRESHOLD = 499.0;
-  public static readonly STANDARD_SHIPPING_FEE = 50.0;
-
   /**
    * Single authoritative discount + shipping + final total calculation.
    * Used identically by /api/coupons/validate, OrderService.checkoutOrder, and PayU retries.
@@ -45,10 +43,7 @@ export class CouponService {
 
     const discountAmount = Math.max(0, Math.min(cleanSubtotal, parseFloat(rawDiscount.toFixed(2))));
     const updatedSubtotal = Math.max(0, parseFloat((cleanSubtotal - discountAmount).toFixed(2)));
-    const shippingFee =
-      cleanSubtotal === 0 || cleanSubtotal >= this.FREE_SHIPPING_THRESHOLD
-        ? 0.0
-        : this.STANDARD_SHIPPING_FEE;
+    const shippingFee = cleanSubtotal > 0 ? ONLINE_SHIPPING_FEE : 0.0;
     const finalPayableAmount = Math.max(0, parseFloat((updatedSubtotal + shippingFee).toFixed(2)));
 
     return {
@@ -61,7 +56,7 @@ export class CouponService {
       subtotal: cleanSubtotal,
       updated_subtotal: updatedSubtotal,
       shipping_fee: shippingFee,
-      free_shipping_threshold: this.FREE_SHIPPING_THRESHOLD,
+      free_shipping_threshold: 0,
       final_payable_amount: finalPayableAmount,
       message: `Coupon ${coupon.code} applied! You saved ₹${discountAmount.toFixed(2)}.`
     };

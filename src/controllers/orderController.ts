@@ -1,12 +1,14 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { OrderService } from '../services/orderService';
+import { InvoiceService } from '../services/invoiceService';
 import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
 import { resolveCartIdentity } from './cartController';
 import { JwtUserPayload } from '../types/auth';
 import { getJwtSecret, isProductionEnv } from '../config/security';
 import { isTokenBlocked } from '../utils/tokenBlocklist';
+import { OrderLifecycleRepository } from '../repositories/orderLifecycleRepository';
 
 /**
  * Safely extract authenticated user ID from req.user or Authorization header
@@ -31,6 +33,16 @@ function extractUserId(req: Request): string | undefined {
 }
 
 export class OrderController {
+  public static cancelOrder = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const userId = String(req.user?.id || '');
+      if (!userId) { res.status(401).json({ status: 'error', message: 'Authentication required.' }); return; }
+      const result = await OrderLifecycleRepository.cancel(String(req.params.id), 'customer', Number(userId), String(req.body?.reason || '').trim(), userId);
+      res.json({ status: 'success', message: 'Order cancelled successfully.', order: result.order, refund: result.refund });
+    } catch (error: any) {
+      res.status(error.statusCode || 500).json({ status: 'error', message: error.message || 'Unable to cancel order.' });
+    }
+  };
   /**
    * POST /api/orders
    * Quick single-item order placement (backward compatible with existing frontend & tests)
@@ -172,6 +184,42 @@ export class OrderController {
   };
 
   /**
+   * GET /api/orders/:id/invoice
+   * Retrieve GST Tax Invoice for an authenticated customer's eligible paid order
+   */
+  public static getOrderInvoice = async (req: Request, res: Response): Promise<void> => {
+    try {
+      const userId = req.user?.id;
+      const orderId = Array.isArray(req.params.id) ? req.params.id[0] : String(req.params.id);
+
+      // Enforce ownership first so other customers' or guest orders never leak
+      await OrderService.getOrderDetails(orderId, userId ? String(userId) : undefined);
+
+      const invoice = await InvoiceService.getInvoice(orderId);
+      if (!invoice) {
+        res.status(404).json({
+          status: 'error',
+          message: 'Order not found'
+        });
+        return;
+      }
+
+      res.status(200).json({
+        status: 'success',
+        success: true,
+        invoice,
+        order: invoice
+      });
+    } catch (error: any) {
+      const statusCode = error.statusCode || 400;
+      res.status(statusCode).json({
+        status: 'error',
+        message: error.message || 'Failed to retrieve order invoice'
+      });
+    }
+  };
+
+  /**
    * GET /api/orders/track/:orderRef
    * Public order tracking endpoint with mandatory phone verification
    * Sanitizes response to strictly protect customer private information
@@ -206,6 +254,8 @@ export class OrderController {
         delivered_at: order.delivered_at,
         courier_name: order.courier_name,
         tracking_number: order.tracking_number,
+        tracking_url: (order as any).tracking_url,
+        estimated_delivery_date: (order as any).estimated_delivery_date,
         items: order.items.map(it => ({
           product_name: it.product_name,
           quantity: it.quantity

@@ -9,6 +9,7 @@
     "postinstall": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
+    "dev:test": "node -e \"const { spawnSync } = require('child_process'); const r = spawnSync('npx', ['tsx', 'watch', 'src/server.ts'], { stdio: 'inherit', shell: true, env: { ...process.env, ENV_FILE: '.env.test' } }); process.exit(r.status ?? 1);\"",
     "admin:migrate": "tsx scripts/runAdminMigration.ts",
     "admin:setup": "tsx scripts/setupAdmin.ts",
     "admin:verify": "tsx scripts/verifyAdminAuth.ts",

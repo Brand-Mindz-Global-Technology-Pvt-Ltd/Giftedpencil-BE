@@ -2,12 +2,24 @@ import fs from 'fs';
 import path from 'path';
 import { sanitizePolicyHtml } from '../utils/htmlSanitizer';
 
+export interface CompanyBankDetails {
+  bankName?: string;
+  accountName?: string;
+  accountNumber?: string;
+  ifsc?: string;
+  branch?: string;
+}
+
 export interface CompanySettingData {
   companyName: string;
   email: string;
   phone: string;
   address: string;
   logo: string | null;
+  gstin?: string;
+  tax_enabled?: boolean;
+  state?: string;
+  bankDetails?: CompanyBankDetails;
   updatedAt?: string;
 }
 

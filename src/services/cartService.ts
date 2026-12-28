@@ -1,11 +1,9 @@
 import { ProductRepository } from '../repositories/productRepository';
 import { CartRepository, CartIdentity } from '../repositories/cartRepository';
 import { CartItem, CartSummary } from '../types';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 
 export class CartService {
-  private static readonly FREE_SHIPPING_THRESHOLD = 499.00;
-  private static readonly STANDARD_SHIPPING_FEE = 50.00;
-
   /**
    * Recalculate and return full cart summary from MySQL
    */
@@ -22,7 +20,7 @@ export class CartService {
     }
 
     subtotal = parseFloat(subtotal.toFixed(2));
-    const shippingFee = subtotal === 0 || subtotal >= this.FREE_SHIPPING_THRESHOLD ? 0.00 : this.STANDARD_SHIPPING_FEE;
+    const shippingFee = totalItems > 0 ? ONLINE_SHIPPING_FEE : 0.00;
     const grandTotal = parseFloat((subtotal + shippingFee).toFixed(2));
 
     return {
@@ -30,7 +28,7 @@ export class CartService {
       total_items: totalItems,
       subtotal,
       shipping_fee: shippingFee,
-      free_shipping_threshold: this.FREE_SHIPPING_THRESHOLD,
+      free_shipping_threshold: 0,
       grand_total: grandTotal,
       currency: 'INR'
     };

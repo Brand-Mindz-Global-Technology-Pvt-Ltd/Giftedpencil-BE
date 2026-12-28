@@ -102,6 +102,12 @@ export class OrderRepository {
       payment_id: row.payment_id || undefined,
       courier_name: row.courier_name || undefined,
       tracking_number: row.tracking_number || undefined,
+      tracking_url: row.tracking_url || undefined,
+      estimated_delivery_date: row.estimated_delivery_date || undefined,
+      cancellation_reason: row.cancellation_reason || undefined,
+      cancelled_at: row.cancelled_at instanceof Date
+        ? row.cancelled_at.toISOString()
+        : (row.cancelled_at || undefined),
       dispatched_at: row.dispatched_at instanceof Date
         ? row.dispatched_at.toISOString()
         : (row.dispatched_at || undefined),
@@ -522,6 +528,306 @@ export class OrderRepository {
   /**
    * Update order status (e.g. Processing, Dispatched, Delivered, Cancelled)
    */
+  /**
+   * Atomically finalize a verified PayU payment:
+   * - Locks the `payments` row (`FOR UPDATE`) to serialize concurrent verify & webhook calls
+   * - Checks idempotency (`payments.order_id` or existing `orders.order_reference`)
+   * - Validates & deducts product stock; on post-payment stock shortage, preserves audit trail in `payments`
+   * - Inserts `orders` (`Paid` / `Processing`) and `order_items`
+   * - Clears user's active cart, records coupon usage (`SAVEPOINT`), and updates `payments` to `SUCCESS`
+   */
+  public static async finalizePaidPayuOrderFromPayment(params: {
+    paymentRowId: number;
+    orderReference: string;
+    gatewayPaymentId?: string;
+    snapshot: {
+      orderData: {
+        order_reference: string;
+        user_id?: number | null;
+        customer_name: string;
+        phone: string;
+        email?: string;
+        address: string;
+        city?: string;
+        state?: string;
+        pincode?: string;
+        delivery_address_snapshot: DeliveryAddressSnapshot;
+        subtotal: number;
+        shipping_fee: number;
+        discount_amount?: number;
+        coupon_id?: number | null;
+        coupon_code?: string | null;
+        total_price: number;
+        payment_method?: string;
+      };
+      items: OrderItem[];
+    };
+  }): Promise<{ order: Order; alreadyFinalized: boolean }> {
+    const connection = await pool.getConnection();
+    let finalizedOrderId: number | null = null;
+    let alreadyFinalized = false;
+
+    try {
+      await connection.beginTransaction();
+
+      // 1. Lock payment attempt row to prevent concurrent browser-verify + webhook race conditions
+      const [paymentRows] = await connection.query<RowDataPacket[]>(
+        'SELECT id, transaction_id, order_id, order_reference, user_id, amount, payment_status, raw_response FROM payments WHERE id = ? FOR UPDATE',
+        [params.paymentRowId]
+      );
+
+      if (paymentRows.length === 0) {
+        const err: any = new Error('Payment record not found for finalization.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const lockedPayment = paymentRows[0];
+
+      // 2. Idempotency: check if this payment or order_reference already produced an order
+      if (lockedPayment.order_id) {
+        finalizedOrderId = Number(lockedPayment.order_id);
+        alreadyFinalized = true;
+        await connection.commit();
+      } else {
+        const [existingOrders] = await connection.query<RowDataPacket[]>(
+          'SELECT id FROM orders WHERE order_reference = ? LIMIT 1 FOR UPDATE',
+          [params.orderReference]
+        );
+
+        if (existingOrders.length > 0) {
+          finalizedOrderId = Number(existingOrders[0].id);
+          alreadyFinalized = true;
+          await connection.query(
+            `UPDATE payments
+             SET order_id = ?,
+                 payment_status = 'SUCCESS',
+                 gateway_payment_id = COALESCE(?, gateway_payment_id),
+                 verified_at = COALESCE(verified_at, CURRENT_TIMESTAMP),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [finalizedOrderId, params.gatewayPaymentId || null, lockedPayment.id]
+          );
+          await connection.commit();
+        } else {
+          // 3. Revalidate & deduct stock atomically before inserting the order
+          const items = params.snapshot.items || [];
+          for (const item of items) {
+            const pId = Number(item.product_id);
+            const qty = Number(item.quantity);
+            const [productRows] = await connection.query<RowDataPacket[]>(
+              'SELECT id, name, stock_quantity FROM products WHERE id = ? FOR UPDATE',
+              [pId]
+            );
+
+            if (productRows.length === 0) {
+              const err: any = new Error(`Product with ID ${pId} not found during payment finalization.`);
+              err.statusCode = 409;
+              err.code = 'PAYU_POST_PAYMENT_STOCK_SHORTAGE';
+              throw err;
+            }
+
+            const currentStock = Number(productRows[0].stock_quantity);
+            const productName = productRows[0].name || item.product_name || `Product #${pId}`;
+            if (currentStock < qty) {
+              const err: any = new Error(
+                `Payment captured, but "${productName}" is out of stock (Requested: ${qty}, Available: ${currentStock}). Please contact support with reference ${params.orderReference}.`
+              );
+              err.statusCode = 409;
+              err.code = 'PAYU_POST_PAYMENT_STOCK_SHORTAGE';
+              throw err;
+            }
+
+            const [deductResult] = await connection.query<ResultSetHeader>(
+              'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+              [qty, pId, qty]
+            );
+            if (deductResult.affectedRows === 0) {
+              const err: any = new Error(
+                `Payment captured, but stock deduction failed for "${productName}". Please contact support with reference ${params.orderReference}.`
+              );
+              err.statusCode = 409;
+              err.code = 'PAYU_POST_PAYMENT_STOCK_SHORTAGE';
+              throw err;
+            }
+          }
+
+          // 4. Insert confirmed Paid order into `orders`
+          const od = params.snapshot.orderData;
+          const hasCoupon = Boolean(od.coupon_id && od.coupon_code);
+          const insertOrderSql = hasCoupon
+            ? `
+            INSERT INTO orders (
+              order_reference, user_id, customer_name, phone, email,
+              address, city, state, pincode, delivery_address_snapshot,
+              subtotal, shipping_fee, discount_amount, coupon_id, coupon_code, total_price,
+              order_status, payment_status, payment_method, payment_id,
+              product_id, quantity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Processing', 'Paid', ?, ?, ?, ?)
+          `
+            : `
+            INSERT INTO orders (
+              order_reference, user_id, customer_name, phone, email,
+              address, city, state, pincode, delivery_address_snapshot,
+              subtotal, shipping_fee, discount_amount, total_price,
+              order_status, payment_status, payment_method, payment_id,
+              product_id, quantity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Processing', 'Paid', ?, ?, ?, ?)
+          `;
+
+          const singleProductId = items.length === 1 ? items[0].product_id : null;
+          const singleQuantity = items.length === 1 ? items[0].quantity : null;
+
+          const insertParams = hasCoupon
+            ? [
+                params.orderReference,
+                od.user_id || lockedPayment.user_id || null,
+                od.customer_name,
+                od.phone,
+                od.email || null,
+                od.address,
+                od.city || null,
+                od.state || null,
+                od.pincode || null,
+                JSON.stringify(od.delivery_address_snapshot),
+                od.subtotal,
+                od.shipping_fee,
+                od.discount_amount || 0,
+                od.coupon_id,
+                od.coupon_code,
+                od.total_price,
+                od.payment_method || 'PAYU',
+                params.gatewayPaymentId || lockedPayment.transaction_id || null,
+                singleProductId,
+                singleQuantity
+              ]
+            : [
+                params.orderReference,
+                od.user_id || lockedPayment.user_id || null,
+                od.customer_name,
+                od.phone,
+                od.email || null,
+                od.address,
+                od.city || null,
+                od.state || null,
+                od.pincode || null,
+                JSON.stringify(od.delivery_address_snapshot),
+                od.subtotal,
+                od.shipping_fee,
+                od.discount_amount || 0,
+                od.total_price,
+                od.payment_method || 'PAYU',
+                params.gatewayPaymentId || lockedPayment.transaction_id || null,
+                singleProductId,
+                singleQuantity
+              ];
+
+          let orderResult: ResultSetHeader;
+          try {
+            const [res] = await connection.query<ResultSetHeader>(insertOrderSql, insertParams);
+            orderResult = res;
+          } catch (err) {
+            if (hasCoupon) {
+              wrapSchemaUnavailableError(err);
+            }
+            throw err;
+          }
+
+          finalizedOrderId = orderResult.insertId;
+
+          // 5. Insert `order_items`
+          if (items.length > 0) {
+            const itemSql = `
+              INSERT INTO order_items (
+                order_id, product_id, product_name, product_slug,
+                product_image, unit_price, quantity, total_price
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `;
+            for (const item of items) {
+              await connection.query(itemSql, [
+                finalizedOrderId,
+                item.product_id,
+                item.product_name,
+                null,
+                item.image || null,
+                item.price,
+                item.quantity,
+                item.total_price
+              ]);
+            }
+          }
+
+          // 6. Clear active user cart after successful order creation
+          const resolvedUserId = od.user_id || lockedPayment.user_id;
+          if (resolvedUserId) {
+            await connection.query(
+              `DELETE ci FROM cart_items ci
+               INNER JOIN carts c ON c.id = ci.cart_id
+               WHERE c.user_id = ? AND c.status = 'active'`,
+              [resolvedUserId]
+            );
+          }
+
+          // 7. Record coupon usage inside this transaction (SAVEPOINT-protected)
+          const discountApplied = Number(od.discount_amount || 0);
+          const couponId = od.coupon_id ? Number(od.coupon_id) : null;
+          if (couponId && couponId > 0) {
+            await CouponRepository.recordUsageInTransaction(connection, {
+              couponId,
+              userId: resolvedUserId ? Number(resolvedUserId) : null,
+              orderId: finalizedOrderId,
+              discountApplied
+            });
+          }
+
+          // 8. Link `payments` row to newly created `orders.id` and mark `SUCCESS`
+          await connection.query(
+            `UPDATE payments
+             SET order_id = ?,
+                 payment_status = 'SUCCESS',
+                 gateway_payment_id = COALESCE(?, gateway_payment_id),
+                 verified_at = CURRENT_TIMESTAMP,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [finalizedOrderId, params.gatewayPaymentId || null, lockedPayment.id]
+          );
+
+          await connection.commit();
+        }
+      }
+    } catch (error: any) {
+      await connection.rollback();
+      if (error?.code === 'PAYU_POST_PAYMENT_STOCK_SHORTAGE') {
+        try {
+          await pool.query(
+            `UPDATE payments
+             SET gateway_payment_id = COALESCE(?, gateway_payment_id),
+                 simulation_note = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND order_id IS NULL`,
+            [
+              params.gatewayPaymentId || null,
+              `STOCK_SHORTAGE_AFTER_PAYMENT_CAPTURE: ${String(error.message || '').slice(0, 180)}`,
+              params.paymentRowId
+            ]
+          );
+        } catch {
+          // Do not mask the primary stock-shortage error
+        }
+      }
+      throw error;
+    } finally {
+      connection.release();
+    }
+
+    const order = finalizedOrderId ? await this.findByIdOrReference(finalizedOrderId) : null;
+    if (!order) {
+      throw new Error('Order could not be loaded after payment finalization.');
+    }
+
+    return { order, alreadyFinalized };
+  }
+
   public static async updateOrderStatus(
     idOrRef: string | number,
     orderStatus: string

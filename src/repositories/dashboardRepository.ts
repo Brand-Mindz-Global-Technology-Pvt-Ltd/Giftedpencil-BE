@@ -12,6 +12,25 @@ import {
 } from '../types/dashboard';
 
 export class DashboardRepository {
+  private static readonly SUCCESSFUL_ORDER_SQL =
+    "LOWER(COALESCE(payment_status, '')) IN ('paid', 'captured') AND LOWER(COALESCE(order_status, '')) <> 'cancelled'";
+
+  private static readonly SUCCESSFUL_ORDER_SQL_O =
+    "LOWER(COALESCE(o.payment_status, '')) IN ('paid', 'captured') AND LOWER(COALESCE(o.order_status, '')) <> 'cancelled'";
+
+  private static getLocalDateKey(d: Date): string {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  private static getMonthKey(y: number, mZeroIndexed: number): string {
+    return `${y}-${String(mZeroIndexed + 1).padStart(2, '0')}`;
+  }
+
+  private static readonly SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  private static readonly SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   /**
    * Get basic product counts and stock breakdown
    */
@@ -101,7 +120,7 @@ export class DashboardRepository {
   }
 
   /**
-   * Get order counts breakdown
+   * Get order counts breakdown (successful, non-cancelled online & offline orders only)
    */
   public static async getOrderStats(): Promise<{
     total: number;
@@ -116,6 +135,7 @@ export class DashboardRepository {
         COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) THEN 1 ELSE 0 END), 0) AS thisMonth,
         COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) THEN 1 ELSE 0 END), 0) AS lastMonth
       FROM orders
+      WHERE ${this.SUCCESSFUL_ORDER_SQL}
     `);
 
     return {
@@ -128,8 +148,7 @@ export class DashboardRepository {
 
   /**
    * Get sales calculation
-   * Sales criteria: Realized/paid orders (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered'))
-   * Excludes cancelled orders and failed payments.
+   * Sales criteria: Successful, non-cancelled orders (payment_status IN ('Paid', 'Captured') AND order_status <> 'Cancelled')
    */
   public static async getSalesStats(): Promise<{
     total: number;
@@ -140,11 +159,11 @@ export class DashboardRepository {
   }> {
     const [rows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        COALESCE(SUM(CASE WHEN payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS totalSales,
-        COALESCE(SUM(CASE WHEN order_status != 'Cancelled' AND payment_status != 'Failed' THEN total_price ELSE 0 END), 0) AS grossSales,
-        COALESCE(SUM(CASE WHEN (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) AND DATE(created_at) = CURDATE() THEN total_price ELSE 0 END), 0) AS today,
-        COALESCE(SUM(CASE WHEN (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) AND YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) THEN total_price ELSE 0 END), 0) AS thisMonth,
-        COALESCE(SUM(CASE WHEN (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) AND YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) THEN total_price ELSE 0 END), 0) AS lastMonth
+        COALESCE(SUM(CASE WHEN ${this.SUCCESSFUL_ORDER_SQL} THEN total_price ELSE 0 END), 0) AS totalSales,
+        COALESCE(SUM(CASE WHEN LOWER(COALESCE(order_status, '')) <> 'cancelled' AND LOWER(COALESCE(payment_status, '')) <> 'failed' THEN total_price ELSE 0 END), 0) AS grossSales,
+        COALESCE(SUM(CASE WHEN (${this.SUCCESSFUL_ORDER_SQL}) AND DATE(created_at) = CURDATE() THEN total_price ELSE 0 END), 0) AS today,
+        COALESCE(SUM(CASE WHEN (${this.SUCCESSFUL_ORDER_SQL}) AND YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) THEN total_price ELSE 0 END), 0) AS thisMonth,
+        COALESCE(SUM(CASE WHEN (${this.SUCCESSFUL_ORDER_SQL}) AND YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) THEN total_price ELSE 0 END), 0) AS lastMonth
       FROM orders
     `);
 
@@ -219,7 +238,7 @@ export class DashboardRepository {
   }
 
   /**
-   * Get top selling products aggregated from order_items
+   * Get top selling products aggregated from order_items joined with successful, non-cancelled orders
    */
   public static async getTopProducts(limit = 5): Promise<TopProductItem[]> {
     const safeLimit = Math.max(1, Math.min(50, Number(limit) || 5));
@@ -231,8 +250,10 @@ export class DashboardRepository {
         COALESCE(SUM(oi.quantity), 0) AS totalSold,
         COALESCE(SUM(oi.total_price), 0) AS totalSales
       FROM order_items oi
+      INNER JOIN orders o ON oi.order_id = o.id
       LEFT JOIN products p ON oi.product_id = p.id
       LEFT JOIN categories c ON p.category_id = c.id
+      WHERE ${this.SUCCESSFUL_ORDER_SQL_O}
       GROUP BY oi.product_id, name, category
       ORDER BY totalSold DESC, totalSales DESC
       LIMIT ?
@@ -255,7 +276,7 @@ export class DashboardRepository {
   }
 
   /**
-   * Get daily deliveries for current week vs last week
+   * Get daily successful orders for current week vs last week (Mon-Sun)
    */
   public static async getWeeklyDeliveries(): Promise<DailyDeliveryItem[]> {
     const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -266,14 +287,14 @@ export class DashboardRepository {
         COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE(), 1) THEN 1 ELSE 0 END), 0) AS this_week,
         COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1) THEN 1 ELSE 0 END), 0) AS last_week
       FROM orders
+      WHERE YEARWEEK(created_at, 1) >= YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1)
+        AND ${this.SUCCESSFUL_ORDER_SQL}
       GROUP BY day_num
     `);
 
-    // Map MySQL DAYOFWEEK (1 = Sunday, 2 = Monday, ..., 7 = Saturday) to Mon-Sun
     const lookup: Record<string, { today: number; lastWeek: number }> = {};
     rows.forEach((r) => {
       const dNum = Number(r.day_num);
-      // 2 -> Mon (idx 0), 3 -> Tue (idx 1), ..., 7 -> Sat (idx 5), 1 -> Sun (idx 6)
       const dayName = dNum === 1 ? 'Sun' : days[dNum - 2];
       lookup[dayName] = {
         today: Number(r.this_week || 0),
@@ -289,97 +310,159 @@ export class DashboardRepository {
   }
 
   /**
-   * Get monthly orders and delivered orders for last 6 months
+   * Get monthly successful orders across complete 6 calendar months (zero-filled)
    */
   public static async getMonthlyVolume(): Promise<MonthlyVolumeItem[]> {
     const [rows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        DATE_FORMAT(created_at, '%b') AS month_name,
         YEAR(created_at) AS order_year,
         MONTH(created_at) AS order_month,
         COUNT(*) AS total_orders,
-        COALESCE(SUM(CASE WHEN order_status IN ('Delivered', 'Processing') THEN 1 ELSE 0 END), 0) AS delivered_orders
+        COALESCE(SUM(CASE WHEN LOWER(COALESCE(order_status, '')) = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered_orders
       FROM orders
-      WHERE created_at >= CURDATE() - INTERVAL 6 MONTH
-      GROUP BY order_year, order_month, month_name
+      WHERE created_at >= DATE_FORMAT(CURDATE() - INTERVAL 5 MONTH, '%Y-%m-01')
+        AND ${this.SUCCESSFUL_ORDER_SQL}
+      GROUP BY order_year, order_month
       ORDER BY order_year ASC, order_month ASC
     `);
 
-    return rows.map((r) => ({
-      name: String(r.month_name),
-      totalOrders: Number(r.total_orders || 0),
-      deliveredOrders: Number(r.delivered_orders || 0)
-    }));
+    const byMonth = new Map<string, { totalOrders: number; deliveredOrders: number }>();
+    rows.forEach((r) => {
+      const key = `${Number(r.order_year)}-${String(Number(r.order_month)).padStart(2, '0')}`;
+      byMonth.set(key, {
+        totalOrders: Number(r.total_orders || 0),
+        deliveredOrders: Number(r.delivered_orders || 0)
+      });
+    });
+
+    const now = new Date();
+    const result: MonthlyVolumeItem[] = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = this.getMonthKey(d.getFullYear(), d.getMonth());
+      const entry = byMonth.get(key);
+      result.push({
+        name: this.SHORT_MONTHS[d.getMonth()],
+        totalOrders: entry?.totalOrders || 0,
+        deliveredOrders: entry?.deliveredOrders || 0
+      });
+    }
+    return result;
   }
 
   /**
-   * Get revenue breakdown (Online vs COD) for monthly, weekly, yearly with summary
+   * Get revenue breakdown (Prepaid/Non-COD vs COD) for complete 7-day, 6-month, and 5-year buckets
    */
   public static async getRevenueBreakdown(): Promise<RevenueResponseData> {
     const [monthlyRows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        DATE_FORMAT(created_at, '%b') AS month_name,
         YEAR(created_at) AS order_year,
         MONTH(created_at) AS order_month,
-        COALESCE(SUM(CASE WHEN payment_method != 'COD' AND (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) THEN total_price ELSE 0 END), 0) AS online_revenue,
-        COALESCE(SUM(CASE WHEN payment_method = 'COD' AND order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS cod_revenue
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) <> 'COD' THEN total_price ELSE 0 END), 0) AS online_revenue,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) = 'COD' THEN total_price ELSE 0 END), 0) AS cod_revenue
       FROM orders
-      WHERE created_at >= CURDATE() - INTERVAL 6 MONTH
-      GROUP BY order_year, order_month, month_name
+      WHERE created_at >= DATE_FORMAT(CURDATE() - INTERVAL 5 MONTH, '%Y-%m-01')
+        AND ${this.SUCCESSFUL_ORDER_SQL}
+      GROUP BY order_year, order_month
       ORDER BY order_year ASC, order_month ASC
     `);
 
-    const chartData = monthlyRows.map((r) => ({
-      name: String(r.month_name),
-      onlineRevenue: Number(r.online_revenue || 0),
-      codRevenue: Number(r.cod_revenue || 0)
-    }));
+    const byMonth = new Map<string, { onlineRevenue: number; codRevenue: number }>();
+    monthlyRows.forEach((r) => {
+      const key = `${Number(r.order_year)}-${String(Number(r.order_month)).padStart(2, '0')}`;
+      byMonth.set(key, {
+        onlineRevenue: Number(r.online_revenue || 0),
+        codRevenue: Number(r.cod_revenue || 0)
+      });
+    });
 
-    // Weekly chart data (last 6-7 days)
+    const now = new Date();
+    const chartData: MonthlyRevenueItem[] = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = this.getMonthKey(d.getFullYear(), d.getMonth());
+      const entry = byMonth.get(key);
+      chartData.push({
+        name: this.SHORT_MONTHS[d.getMonth()],
+        onlineRevenue: entry?.onlineRevenue || 0,
+        codRevenue: entry?.codRevenue || 0
+      });
+    }
+
+    // Weekly chart data (last 7 calendar days, zero-filled)
     const [weeklyRows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        DATE_FORMAT(created_at, '%a') AS day_name,
-        DATE(created_at) AS order_date,
-        COALESCE(SUM(CASE WHEN payment_method != 'COD' AND (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) THEN total_price ELSE 0 END), 0) AS online_revenue,
-        COALESCE(SUM(CASE WHEN payment_method = 'COD' AND order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS cod_revenue
+        DATE_FORMAT(DATE(created_at), '%Y-%m-%d') AS day_key,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) <> 'COD' THEN total_price ELSE 0 END), 0) AS online_revenue,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) = 'COD' THEN total_price ELSE 0 END), 0) AS cod_revenue
       FROM orders
       WHERE created_at >= CURDATE() - INTERVAL 6 DAY
-      GROUP BY order_date, day_name
-      ORDER BY order_date ASC
+        AND ${this.SUCCESSFUL_ORDER_SQL}
+      GROUP BY day_key
+      ORDER BY day_key ASC
     `);
 
-    const weeklyChartData = weeklyRows.map((r) => ({
-      name: String(r.day_name),
-      onlineRevenue: Number(r.online_revenue || 0),
-      codRevenue: Number(r.cod_revenue || 0)
-    }));
+    const byDay = new Map<string, { onlineRevenue: number; codRevenue: number }>();
+    weeklyRows.forEach((r) => {
+      byDay.set(String(r.day_key), {
+        onlineRevenue: Number(r.online_revenue || 0),
+        codRevenue: Number(r.cod_revenue || 0)
+      });
+    });
 
-    // Yearly chart data
+    const weeklyChartData: MonthlyRevenueItem[] = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const key = this.getLocalDateKey(d);
+      const entry = byDay.get(key);
+      weeklyChartData.push({
+        name: this.SHORT_DAYS[d.getDay()],
+        onlineRevenue: entry?.onlineRevenue || 0,
+        codRevenue: entry?.codRevenue || 0
+      });
+    }
+
+    // Yearly chart data (complete 5 calendar years, zero-filled)
     const [yearlyRows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        CAST(YEAR(created_at) AS CHAR) AS year_name,
-        COALESCE(SUM(CASE WHEN payment_method != 'COD' AND (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) THEN total_price ELSE 0 END), 0) AS online_revenue,
-        COALESCE(SUM(CASE WHEN payment_method = 'COD' AND order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS cod_revenue
+        YEAR(created_at) AS order_year,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) <> 'COD' THEN total_price ELSE 0 END), 0) AS online_revenue,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(payment_method, '')) = 'COD' THEN total_price ELSE 0 END), 0) AS cod_revenue
       FROM orders
-      WHERE created_at >= CURDATE() - INTERVAL 5 YEAR
-      GROUP BY year_name
-      ORDER BY year_name ASC
+      WHERE created_at >= MAKEDATE(YEAR(CURDATE()) - 4, 1)
+        AND ${this.SUCCESSFUL_ORDER_SQL}
+      GROUP BY order_year
+      ORDER BY order_year ASC
     `);
 
-    const yearlyChartData = yearlyRows.map((r) => ({
-      name: String(r.year_name),
-      onlineRevenue: Number(r.online_revenue || 0),
-      codRevenue: Number(r.cod_revenue || 0)
-    }));
+    const byYear = new Map<number, { onlineRevenue: number; codRevenue: number }>();
+    yearlyRows.forEach((r) => {
+      byYear.set(Number(r.order_year), {
+        onlineRevenue: Number(r.online_revenue || 0),
+        codRevenue: Number(r.cod_revenue || 0)
+      });
+    });
 
-    // Summary calculations (last week vs last month)
+    const yearlyChartData: MonthlyRevenueItem[] = [];
+    for (let i = 4; i >= 0; i--) {
+      const yr = now.getFullYear() - i;
+      const entry = byYear.get(yr);
+      yearlyChartData.push({
+        name: String(yr),
+        onlineRevenue: entry?.onlineRevenue || 0,
+        codRevenue: entry?.codRevenue || 0
+      });
+    }
+
+    // Summary calculations (last week vs last month, successful non-cancelled orders only)
     const [summaryRows] = await pool.query<RowDataPacket[]>(`
       SELECT 
-        COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1) AND payment_method != 'COD' AND (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) THEN total_price ELSE 0 END), 0) AS last_week_online,
-        COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1) AND payment_method = 'COD' AND order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS last_week_cod,
-        COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) AND payment_method != 'COD' AND (payment_status = 'Paid' OR order_status IN ('Processing', 'Shipped', 'Delivered')) THEN total_price ELSE 0 END), 0) AS last_month_online,
-        COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) AND payment_method = 'COD' AND order_status IN ('Processing', 'Shipped', 'Delivered') THEN total_price ELSE 0 END), 0) AS last_month_cod
+        COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1) AND UPPER(COALESCE(payment_method, '')) <> 'COD' THEN total_price ELSE 0 END), 0) AS last_week_online,
+        COALESCE(SUM(CASE WHEN YEARWEEK(created_at, 1) = YEARWEEK(CURDATE() - INTERVAL 1 WEEK, 1) AND UPPER(COALESCE(payment_method, '')) = 'COD' THEN total_price ELSE 0 END), 0) AS last_week_cod,
+        COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) AND UPPER(COALESCE(payment_method, '')) <> 'COD' THEN total_price ELSE 0 END), 0) AS last_month_online,
+        COALESCE(SUM(CASE WHEN YEAR(created_at) = YEAR(CURDATE() - INTERVAL 1 MONTH) AND MONTH(created_at) = MONTH(CURDATE() - INTERVAL 1 MONTH) AND UPPER(COALESCE(payment_method, '')) = 'COD' THEN total_price ELSE 0 END), 0) AS last_month_cod
       FROM orders
+      WHERE ${this.SUCCESSFUL_ORDER_SQL}
     `);
 
     const s = summaryRows[0] || {};

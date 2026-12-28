@@ -176,12 +176,16 @@ export interface Order {
   coupon_id?: number;
   coupon_code?: string;
   total_price: number;
-  order_status: 'Pending' | 'Processing' | 'Dispatched' | 'Delivered' | 'Cancelled' | string;
+  order_status: 'Pending' | 'Confirmed' | 'Processing' | 'Shipped' | 'Delivered' | 'Cancelled' | string;
   payment_status: 'Pending' | 'Paid' | 'Failed' | string;
   payment_method: string;
   payment_id?: string;
   courier_name?: string;
   tracking_number?: string;
+  tracking_url?: string;
+  estimated_delivery_date?: string;
+  cancellation_reason?: string;
+  cancelled_at?: string;
   dispatched_at?: string;
   delivered_at?: string;
   created_at: string;

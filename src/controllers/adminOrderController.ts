@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AdminOrderService } from '../services/adminOrderService';
 import { AdminOrderRepository } from '../repositories/adminOrderRepository';
 import { AdminOrderQueryParams } from '../types/adminOrder';
+import { OrderLifecycleRepository } from '../repositories/orderLifecycleRepository';
 
 export class AdminOrderController {
   /**
@@ -126,7 +127,15 @@ export class AdminOrderController {
         return;
       }
 
-      const updatedOrder = await AdminOrderService.updateOrderStatus(String(orderId).trim(), rawStatus);
+      if (rawStatus.trim().toLowerCase() === 'cancelled') {
+        const lifecycle = await OrderLifecycleRepository.cancel(String(orderId).trim(), 'admin', Number(req.admin?.id), String(req.body?.cancelReason || 'Admin cancellation'));
+        const cancelledOrder = await AdminOrderService.getOrderById(String(lifecycle.order.id));
+        res.status(200).json({ success: true, message: 'Order cancelled successfully', order: cancelledOrder, refund: lifecycle.refund || null });
+        return;
+      }
+
+      const updatedRow = await OrderLifecycleRepository.changeStatus(String(orderId).trim(), rawStatus, 'admin', Number(req.admin?.id));
+      const updatedOrder = updatedRow ? await AdminOrderService.getOrderById(String(updatedRow.id)) : null;
       if (!updatedOrder) {
         res.status(404).json({
           success: false,
@@ -148,9 +157,9 @@ export class AdminOrderController {
       });
     } catch (error: any) {
       console.error('[AdminOrderController.updateOrderStatus] Error:', error);
-      res.status(500).json({
+      res.status(error?.statusCode || 500).json({
         success: false,
-        message: 'Failed to update order status',
+        message: error?.statusCode ? error.message : 'Failed to update order status',
         error: error?.message || 'Internal server error'
       });
     }
@@ -173,21 +182,16 @@ export class AdminOrderController {
 
       const cancelReason = typeof req.body?.cancelReason === 'string' ? req.body.cancelReason.trim() : '';
 
-      const result = await AdminOrderService.cancelOrder(String(orderId).trim(), cancelReason);
-      if (!result.success) {
-        res.status(result.statusCode || 400).json({
-          success: false,
-          message: result.message || 'Failed to cancel order'
-        });
-        return;
-      }
+      const lifecycle = await OrderLifecycleRepository.cancel(String(orderId).trim(), 'admin', Number(req.admin?.id), cancelReason);
+      const result = { success: true, order: await AdminOrderService.getOrderById(String(lifecycle.order.id)), refund: lifecycle.refund };
 
       res.status(200).json({
         success: true,
         message: 'Order cancelled successfully',
         orderId: result.order!.orderId,
         orderStatus: result.order!.orderStatus,
-        cancelReason: cancelReason || null,
+        cancelReason: lifecycle.order.cancellation_reason || cancelReason || null,
+        refund: lifecycle.refund || null,
         order: result.order,
         data: {
           order: result.order,
@@ -197,9 +201,9 @@ export class AdminOrderController {
       });
     } catch (error: any) {
       console.error('[AdminOrderController.cancelOrder] Error:', error);
-      res.status(500).json({
+      res.status(error?.statusCode || 500).json({
         success: false,
-        message: 'Failed to cancel order',
+        message: error?.statusCode ? error.message : 'Failed to cancel order',
         error: error?.message || 'Internal server error'
       });
     }

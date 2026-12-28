@@ -1,7 +1,5 @@
 import crypto from 'crypto';
-import dotenv from 'dotenv';
-
-dotenv.config();
+import './env';
 
 const INSECURE_PLACEHOLDER_SECRETS = new Set([
   'the-gifted-pencil-dev-secret-key-2026',

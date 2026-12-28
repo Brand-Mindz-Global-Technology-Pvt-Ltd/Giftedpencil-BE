@@ -118,15 +118,30 @@ export class AdminOrderRepository {
       subtotal: Number(row.subtotal || row.total_price || 0),
       shipping: Number(row.shipping_fee || 0),
       totalAmount: Number(row.total_price || 0),
-      cancelReason
+      cancelReason,
+      courierName: row.courier_name || null,
+      trackingNumber: row.tracking_number || null,
+      trackingUrl: row.tracking_url || null,
+      estimatedDeliveryDate: row.estimated_delivery_date || null,
+      dispatchedAt: row.dispatched_at || null,
+      deliveredAt: row.delivered_at || null
     };
   }
 
   /**
-   * Find paginated orders for Admin with status, search, and sorting
+   * Build shared WHERE clause for Admin Orders listing and CSV export:
+   * - Excludes Offline Sales (`TGP-OFF-%`)
+   * - Includes only successfully completed online payments (`paid` / `captured`)
+   * - Applies optional order_status and search filters
    */
-  public static async findOrders(params: AdminOrderQueryParams = {}): Promise<AdminOrdersListResult> {
-    const whereConditions: string[] = [];
+  private static buildAdminOrdersWhereClause(params: AdminOrderQueryParams = {}): {
+    whereClause: string;
+    queryParams: any[];
+  } {
+    const whereConditions: string[] = [
+      "UPPER(COALESCE(o.order_reference, '')) NOT LIKE 'TGP-OFF-%'",
+      "LOWER(COALESCE(o.payment_status, '')) IN ('paid', 'captured')"
+    ];
     const queryParams: any[] = [];
 
     // Status filter
@@ -145,7 +160,17 @@ export class AdminOrderRepository {
       queryParams.push(q, q, q, q, q);
     }
 
-    const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
+    return {
+      whereClause: `WHERE ${whereConditions.join(' AND ')}`,
+      queryParams
+    };
+  }
+
+  /**
+   * Find paginated orders for Admin with status, search, and sorting
+   */
+  public static async findOrders(params: AdminOrderQueryParams = {}): Promise<AdminOrdersListResult> {
+    const { whereClause, queryParams } = this.buildAdminOrdersWhereClause(params);
 
     // Count total matching orders
     const countSql = `SELECT COUNT(*) AS total FROM orders o ${whereClause}`;
@@ -408,26 +433,7 @@ export class AdminOrderRepository {
    * Applies the exact same status filter, search, and sorting logic
    */
   public static async findOrdersForExport(params: AdminOrderQueryParams = {}): Promise<AdminOrderModel[]> {
-    const whereConditions: string[] = [];
-    const queryParams: any[] = [];
-
-    // Status filter
-    if (params.status && params.status.trim() && params.status.trim().toLowerCase() !== 'all') {
-      const s = params.status.trim().toLowerCase();
-      whereConditions.push('LOWER(o.order_status) = ?');
-      queryParams.push(s);
-    }
-
-    // Search filter across reference, customer name, email, phone, and numeric ID
-    if (params.search && params.search.trim()) {
-      const q = `%${params.search.trim().toLowerCase()}%`;
-      whereConditions.push(
-        '(LOWER(o.order_reference) LIKE ? OR LOWER(o.customer_name) LIKE ? OR LOWER(COALESCE(o.email, \'\')) LIKE ? OR LOWER(COALESCE(o.phone, \'\')) LIKE ? OR CAST(o.id AS CHAR) LIKE ?)'
-      );
-      queryParams.push(q, q, q, q, q);
-    }
-
-    const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
+    const { whereClause, queryParams } = this.buildAdminOrdersWhereClause(params);
 
     // Sorting
     const sort = (params.sort || 'newest').trim().toLowerCase();
