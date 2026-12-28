@@ -46,11 +46,11 @@ const fileFilter = (_req: Request, file: Express.Multer.File, cb: multer.FileFil
   }
 };
 
-// Multer instance with 5MB file size limit and up to 8 files
+// Multer instance with 10MB file size limit and up to 8 files
 export const upload = multer({
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB per file
+    fileSize: 10 * 1024 * 1024, // 10MB per file
     files: 8
   },
   fileFilter
@@ -68,7 +68,7 @@ export const handleUploadErrors = (middleware: RequestHandler): RequestHandler =
         if (err.code === 'LIMIT_FILE_SIZE') {
           res.status(400).json({
             success: false,
-            message: 'File size exceeds 5MB limit. Please upload a smaller image.'
+            message: 'File size exceeds 10MB limit. Please upload a smaller image.'
           });
           return;
         }
