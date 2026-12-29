@@ -5,7 +5,8 @@ export interface CouponValidationError {
 
 export interface NormalizedCouponPayload {
   code: string;
-  discount_type: 'percentage' | 'fixed';
+  discount_type: 'percentage' | 'fixed' | 'shipping';
+  shipping_discount_method: 'fixed' | 'percentage' | 'free_shipping' | null;
   discount_value: number;
   min_order_amount: number;
   max_discount_amount: number | null;
@@ -61,8 +62,8 @@ export class CouponValidator {
     // 2. Discount Type
     const rawType = input.discount_type !== undefined ? String(input.discount_type).trim().toLowerCase() : undefined;
     if (!isUpdate || rawType !== undefined) {
-      if (rawType !== 'percentage' && rawType !== 'fixed') {
-        errors.push({ field: 'discount_type', message: 'Discount type must be percentage or fixed.' });
+      if (rawType !== 'percentage' && rawType !== 'fixed' && rawType !== 'shipping') {
+        errors.push({ field: 'discount_type', message: 'Discount type must be percentage, fixed, or shipping.' });
       } else {
         data.discount_type = rawType;
       }
@@ -70,10 +71,19 @@ export class CouponValidator {
 
     // 3. Discount Value
     if (!isUpdate || input.discount_value !== undefined) {
-      const dv = toPositiveNumber(input.discount_value);
-      if (dv === null || isNaN(dv) || dv <= 0) {
-        errors.push({ field: 'discount_value', message: 'Discount value must be greater than zero.' });
-      } else if ((data.discount_type === 'percentage' || rawType === 'percentage') && dv > 100) {
+      const effectiveType = data.discount_type || rawType;
+      const shippingMethod = input.shipping_discount_method !== undefined ? String(input.shipping_discount_method).trim().toLowerCase() : undefined;
+      if (effectiveType === 'shipping' && !['fixed', 'percentage', 'free_shipping'].includes(shippingMethod || '')) {
+        errors.push({ field: 'shipping_discount_method', message: 'Shipping discount method must be fixed, percentage, or free_shipping.' });
+      }
+      if (effectiveType === 'shipping' && shippingMethod) data.shipping_discount_method = shippingMethod as 'fixed' | 'percentage' | 'free_shipping';
+      else if (effectiveType !== 'shipping') data.shipping_discount_method = null;
+      const dv = effectiveType === 'shipping' && shippingMethod === 'free_shipping'
+        ? (input.discount_value === '' || input.discount_value === undefined || input.discount_value === null ? 0 : Number(input.discount_value))
+        : toPositiveNumber(input.discount_value);
+      if (dv === null || isNaN(dv) || (effectiveType === 'shipping' && shippingMethod === 'free_shipping' ? dv !== 0 : dv <= 0)) {
+        errors.push({ field: 'discount_value', message: effectiveType === 'shipping' && shippingMethod === 'free_shipping' ? 'Free Shipping does not accept a discount value.' : 'Discount value must be greater than zero.' });
+      } else if (((data.discount_type === 'percentage' || rawType === 'percentage') || (effectiveType === 'shipping' && shippingMethod === 'percentage')) && dv > 100) {
         errors.push({ field: 'discount_value', message: 'Percentage discount cannot exceed 100%.' });
       } else {
         data.discount_value = parseFloat(dv.toFixed(2));

@@ -2,6 +2,7 @@ import pool from '../config/db';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
 import { CouponRepository, wrapSchemaUnavailableError } from './couponRepository';
+import { ONLINE_SHIPPING_FEE } from '../config/shipping';
 
 export interface CreateOrderParams {
   order_reference: string;
@@ -17,6 +18,7 @@ export interface CreateOrderParams {
   subtotal: number;
   shipping_fee: number;
   discount_amount?: number;
+  shipping_discount_amount?: number;
   coupon_id?: number | null;
   coupon_code?: string | null;
   total_price: number;
@@ -420,7 +422,7 @@ export class OrderRepository {
       await connection.beginTransaction();
 
       const [lockedOrders] = await connection.query<RowDataPacket[]>(
-        'SELECT id, user_id, payment_status, order_status, product_id, quantity, discount_amount, coupon_id, coupon_code FROM orders WHERE id = ? FOR UPDATE',
+        'SELECT id, user_id, payment_status, order_status, product_id, quantity, subtotal, shipping_fee, discount_amount, coupon_id, coupon_code FROM orders WHERE id = ? FOR UPDATE',
         [Number(existing.id)]
       );
 
@@ -490,7 +492,12 @@ export class OrderRepository {
         }
 
         // Record coupon usage ONLY on first transition to Paid inside this same transaction
-        const discountApplied = Number(lockedOrder.discount_amount || 0);
+        const productDiscountApplied = Number(lockedOrder.discount_amount || 0);
+        const shippingDiscountApplied = Math.max(
+          0,
+          ONLINE_SHIPPING_FEE - Number(lockedOrder.shipping_fee || 0)
+        );
+        const discountApplied = parseFloat((productDiscountApplied + shippingDiscountApplied).toFixed(2));
         const couponId = lockedOrder.coupon_id ? Number(lockedOrder.coupon_id) : null;
         if (couponId && couponId > 0) {
           await CouponRepository.recordUsageInTransaction(connection, {
@@ -555,6 +562,7 @@ export class OrderRepository {
         subtotal: number;
         shipping_fee: number;
         discount_amount?: number;
+        shipping_discount_amount?: number;
         coupon_id?: number | null;
         coupon_code?: string | null;
         total_price: number;
@@ -769,7 +777,12 @@ export class OrderRepository {
           }
 
           // 7. Record coupon usage inside this transaction (SAVEPOINT-protected)
-          const discountApplied = Number(od.discount_amount || 0);
+          const productDiscountApplied = Number(od.discount_amount || 0);
+          const shippingDiscountApplied = Math.max(
+            Number(od.shipping_discount_amount || 0),
+            ONLINE_SHIPPING_FEE - Number(od.shipping_fee || 0)
+          );
+          const discountApplied = parseFloat((productDiscountApplied + shippingDiscountApplied).toFixed(2));
           const couponId = od.coupon_id ? Number(od.coupon_id) : null;
           if (couponId && couponId > 0) {
             await CouponRepository.recordUsageInTransaction(connection, {

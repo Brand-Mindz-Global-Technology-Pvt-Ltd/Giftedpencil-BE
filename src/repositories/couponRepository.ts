@@ -39,7 +39,8 @@ import { NormalizedCouponPayload } from '../validators/couponValidator';
 export interface CouponRecord {
   id: number;
   code: string;
-  discount_type: 'percentage' | 'fixed';
+  discount_type: 'percentage' | 'fixed' | 'shipping';
+  shipping_discount_method: 'fixed' | 'percentage' | 'free_shipping' | null;
   discount_value: number;
   min_order_amount: number;
   max_discount_amount: number | null;
@@ -87,6 +88,7 @@ const COUPON_SELECT_COLUMNS = `
   id,
   code,
   discount_type,
+  shipping_discount_method,
   discount_value,
   min_order_amount,
   max_discount_amount,
@@ -121,7 +123,8 @@ function mapRowToCoupon(row: RowDataPacket): CouponRecord {
   return {
     id: Number(row.id),
     code: String(row.code),
-    discount_type: row.discount_type === 'fixed' ? 'fixed' : 'percentage',
+    discount_type: row.discount_type === 'fixed' || row.discount_type === 'shipping' ? row.discount_type : 'percentage',
+    shipping_discount_method: ['fixed', 'percentage', 'free_shipping'].includes(String(row.shipping_discount_method)) ? row.shipping_discount_method : null,
     discount_value: Number(row.discount_value),
     min_order_amount: Number(row.min_order_amount || 0),
     max_discount_amount: row.max_discount_amount !== null ? Number(row.max_discount_amount) : null,
@@ -215,13 +218,14 @@ export class CouponRepository {
     try {
       const [result] = await pool.query<ResultSetHeader>(
         `INSERT INTO coupons (
-          code, discount_type, discount_value, min_order_amount,
+          code, discount_type, shipping_discount_method, discount_value, min_order_amount,
           max_discount_amount, starts_at, expires_at,
           usage_limit, per_user_limit, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           data.code,
           data.discount_type,
+          data.shipping_discount_method,
           data.discount_value,
           data.min_order_amount,
           data.max_discount_amount,
@@ -262,6 +266,10 @@ export class CouponRepository {
     if (data.discount_type !== undefined) {
       fields.push('discount_type = ?');
       values.push(data.discount_type);
+    }
+    if (data.shipping_discount_method !== undefined) {
+      fields.push('shipping_discount_method = ?');
+      values.push(data.shipping_discount_method);
     }
     if (data.discount_value !== undefined) {
       fields.push('discount_value = ?');

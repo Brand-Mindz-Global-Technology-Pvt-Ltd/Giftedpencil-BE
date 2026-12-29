@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { CartService } from '../services/cartService';
+import { CouponService } from '../services/couponService';
 import { CartValidator } from '../validators/cartValidator';
 import { CartIdentity } from '../repositories/cartRepository';
 import { JwtUserPayload } from '../types/auth';
@@ -105,12 +106,36 @@ export class CartController {
     try {
       const identity = resolveCartIdentity(req, res);
       const cart = await CartService.getCartSummaryAsync(identity);
+      const rawCouponCode = req.query.coupon_code;
+      if (typeof rawCouponCode === 'string' && rawCouponCode.trim()) {
+        const coupon = await CouponService.validateForCart({
+          couponCode: rawCouponCode,
+          items: cart.items,
+          userId: identity.userId || null,
+          cartIdentity: identity
+        });
+
+        cart.shipping_fee = parseFloat((coupon.shipping_fee - coupon.shipping_discount_amount).toFixed(2));
+        cart.grand_total = coupon.final_payable_amount;
+        cart.coupon = {
+          coupon_code: coupon.coupon_code,
+          discount_type: coupon.discount_type,
+          shipping_discount_method: coupon.shipping_discount_method,
+          discount_value: coupon.discount_value,
+          product_discount_amount: coupon.product_discount_amount,
+          shipping_discount_amount: coupon.shipping_discount_amount,
+          updated_subtotal: coupon.updated_subtotal,
+          shipping_fee: coupon.shipping_fee,
+          final_payable_amount: coupon.final_payable_amount
+        };
+      }
       res.status(200).json({
         status: 'success',
         cart
       });
     } catch (error: any) {
-      res.status(500).json({
+      const statusCode = typeof error?.statusCode === 'number' ? error.statusCode : 500;
+      res.status(statusCode).json({
         status: 'error',
         message: error.message || 'Failed to retrieve cart'
       });

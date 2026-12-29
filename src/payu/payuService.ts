@@ -142,7 +142,7 @@ function isDefiniteLinkRejection(error: unknown): boolean {
 }
 
 export interface PayuVerifyResult {
-  status: 'PAID' | 'FAILED' | 'PENDING';
+  status: 'PAID' | 'FAILED' | 'CANCELLED' | 'PENDING';
   order_reference: string;
   order_status: string;
   payment_status: string;
@@ -231,11 +231,12 @@ export class PayuService {
               addressLine: existingOrder.address
             },
             subtotal: Number(existingOrder.subtotal || existingOrder.total_price),
-            shipping_fee: ONLINE_SHIPPING_FEE,
+            shipping_fee: Number(existingOrder.shipping_fee || ONLINE_SHIPPING_FEE),
+            shipping_discount_amount: 0,
             discount_amount: Number(existingOrder.discount_amount || 0),
             coupon_id: existingOrder.coupon_id || null,
             coupon_code: existingOrder.coupon_code || null,
-            total_price: Number((Number(existingOrder.subtotal || existingOrder.total_price) - Number(existingOrder.discount_amount || 0) + ONLINE_SHIPPING_FEE).toFixed(2)),
+            total_price: Number(existingOrder.total_price),
             order_status: 'Pending',
             payment_status: 'Pending',
             payment_method: 'PAYU'
@@ -472,7 +473,7 @@ export class PayuService {
     );
 
     return {
-      status: 'FAILED',
+      status: outcome.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
       order_reference: orderReference,
       order_status: 'Cancelled',
       payment_status: 'FAILED',
@@ -488,7 +489,7 @@ export class PayuService {
   public static async handleWebhook(body: Record<string, unknown>): Promise<{
     verified: boolean;
     processed: boolean;
-    status?: 'PAID' | 'FAILED' | 'PENDING';
+    status?: 'PAID' | 'FAILED' | 'CANCELLED' | 'PENDING';
   }> {
     const config = getPayuWebhookConfig();
     const signatureValid = verifyPayuWebhookHash(

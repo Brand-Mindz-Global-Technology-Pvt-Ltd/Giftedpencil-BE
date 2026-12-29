@@ -9,9 +9,12 @@ export interface CouponCalculationResult {
   valid: boolean;
   coupon_id: number;
   coupon_code: string;
-  discount_type: 'percentage' | 'fixed';
+  discount_type: 'percentage' | 'fixed' | 'shipping';
+  shipping_discount_method: 'fixed' | 'percentage' | 'free_shipping' | null;
   discount_value: number;
   discount_amount: number;
+  product_discount_amount: number;
+  shipping_discount_amount: number;
   subtotal: number;
   updated_subtotal: number;
   shipping_fee: number;
@@ -27,38 +30,43 @@ export class CouponService {
    */
   public static calculateDiscountAndTotals(
     subtotal: number,
-    coupon: Pick<CouponRecord, 'id' | 'code' | 'discount_type' | 'discount_value' | 'max_discount_amount'>
+    coupon: Pick<CouponRecord, 'id' | 'code' | 'discount_type' | 'shipping_discount_method' | 'discount_value' | 'max_discount_amount'>
   ): CouponCalculationResult {
     const cleanSubtotal = Math.max(0, parseFloat(Number(subtotal || 0).toFixed(2)));
 
-    let rawDiscount = 0;
-    if (coupon.discount_type === 'percentage') {
-      rawDiscount = (cleanSubtotal * Number(coupon.discount_value)) / 100;
-      if (coupon.max_discount_amount !== null && coupon.max_discount_amount > 0) {
-        rawDiscount = Math.min(rawDiscount, Number(coupon.max_discount_amount));
-      }
-    } else {
-      rawDiscount = Number(coupon.discount_value);
-    }
-
-    const discountAmount = Math.max(0, Math.min(cleanSubtotal, parseFloat(rawDiscount.toFixed(2))));
-    const updatedSubtotal = Math.max(0, parseFloat((cleanSubtotal - discountAmount).toFixed(2)));
+    let productDiscount = 0;
+    let shippingDiscount = 0;
     const shippingFee = cleanSubtotal > 0 ? ONLINE_SHIPPING_FEE : 0.0;
-    const finalPayableAmount = Math.max(0, parseFloat((updatedSubtotal + shippingFee).toFixed(2)));
+    if (coupon.discount_type === 'percentage') {
+      productDiscount = cleanSubtotal * Number(coupon.discount_value) / 100;
+      if (coupon.max_discount_amount !== null && coupon.max_discount_amount > 0) productDiscount = Math.min(productDiscount, Number(coupon.max_discount_amount));
+    } else if (coupon.discount_type === 'fixed') productDiscount = Number(coupon.discount_value);
+    else if (coupon.shipping_discount_method === 'free_shipping') shippingDiscount = shippingFee;
+    else if (coupon.shipping_discount_method === 'percentage') shippingDiscount = shippingFee * Number(coupon.discount_value) / 100;
+    else shippingDiscount = Number(coupon.discount_value);
+    if (coupon.max_discount_amount !== null && coupon.max_discount_amount > 0) shippingDiscount = Math.min(shippingDiscount, Number(coupon.max_discount_amount));
+
+    const discountAmount = Math.max(0, Math.min(cleanSubtotal, parseFloat(productDiscount.toFixed(2))));
+    shippingDiscount = Math.max(0, Math.min(shippingFee, parseFloat(shippingDiscount.toFixed(2))));
+    const updatedSubtotal = Math.max(0, parseFloat((cleanSubtotal - discountAmount).toFixed(2)));
+    const finalPayableAmount = Math.max(0, parseFloat((updatedSubtotal + shippingFee - shippingDiscount).toFixed(2)));
 
     return {
       valid: true,
       coupon_id: coupon.id,
       coupon_code: coupon.code,
       discount_type: coupon.discount_type,
+      shipping_discount_method: coupon.shipping_discount_method,
       discount_value: coupon.discount_value,
       discount_amount: discountAmount,
+      product_discount_amount: discountAmount,
+      shipping_discount_amount: shippingDiscount,
       subtotal: cleanSubtotal,
       updated_subtotal: updatedSubtotal,
       shipping_fee: shippingFee,
       free_shipping_threshold: 0,
       final_payable_amount: finalPayableAmount,
-      message: `Coupon ${coupon.code} applied! You saved ₹${discountAmount.toFixed(2)}.`
+      message: `Coupon ${coupon.code} applied! You saved \u20B9${(discountAmount + shippingDiscount).toFixed(2)}.`
     };
   }
 
@@ -139,7 +147,7 @@ export class CouponService {
       throw err;
     }
 
-    if (now > new Date(coupon.expires_at).getTime()) {
+    if (now >= new Date(coupon.expires_at).getTime()) {
       const err: any = new Error('This coupon has expired.');
       err.statusCode = 400;
       throw err;
@@ -147,7 +155,7 @@ export class CouponService {
 
     if (params.subtotal < coupon.min_order_amount) {
       const err: any = new Error(
-        `Minimum order amount of ₹${coupon.min_order_amount.toFixed(2)} is required to use this coupon.`
+        `Minimum order amount of \u20B9${coupon.min_order_amount.toFixed(2)} is required to use this coupon.`
       );
       err.statusCode = 400;
       throw err;
@@ -240,6 +248,7 @@ export class CouponService {
     const mergedInput: Record<string, unknown> = {
       code: input.code !== undefined ? input.code : existing.code,
       discount_type: input.discount_type !== undefined ? input.discount_type : existing.discount_type,
+      shipping_discount_method: input.shipping_discount_method !== undefined ? input.shipping_discount_method : existing.shipping_discount_method,
       discount_value: input.discount_value !== undefined ? input.discount_value : existing.discount_value,
       min_order_amount: input.min_order_amount !== undefined ? input.min_order_amount : existing.min_order_amount,
       max_discount_amount:

@@ -165,6 +165,7 @@ export class OrderService {
       subtotal: number;
       shipping_fee: number;
       discount_amount: number;
+      shipping_discount_amount: number;
       coupon_id: number | null;
       coupon_code: string | null;
       total_price: number;
@@ -259,6 +260,7 @@ export class OrderService {
     subtotal = parseFloat(subtotal.toFixed(2));
     let shippingFee = subtotal > 0 ? ONLINE_SHIPPING_FEE : 0.0;
     let discountAmount = 0;
+    let shippingDiscountAmount = 0;
     let grandTotal = parseFloat((subtotal + shippingFee).toFixed(2));
     let appliedCouponId: number | undefined = undefined;
     let appliedCouponCode: string | undefined = undefined;
@@ -279,7 +281,8 @@ export class OrderService {
       appliedCouponId = couponResult.coupon_id;
       appliedCouponCode = couponResult.coupon_code;
       discountAmount = couponResult.discount_amount;
-      shippingFee = ONLINE_SHIPPING_FEE;
+      shippingDiscountAmount = couponResult.shipping_discount_amount;
+      shippingFee = couponResult.shipping_fee - couponResult.shipping_discount_amount;
       grandTotal = couponResult.final_payable_amount;
     }
 
@@ -332,6 +335,7 @@ export class OrderService {
         subtotal,
         shipping_fee: shippingFee,
         discount_amount: discountAmount,
+        shipping_discount_amount: shippingDiscountAmount,
         coupon_id: appliedCouponId || null,
         coupon_code: appliedCouponCode || null,
         total_price: grandTotal,

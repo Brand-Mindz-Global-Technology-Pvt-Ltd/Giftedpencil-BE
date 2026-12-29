@@ -20,7 +20,8 @@ const PAYU_TERMINAL_FAILURE_STATUSES = new Set([
   'dropped',
   'auto_refund',
   'rejected',
-  'declined'
+  'declined',
+  'usercancelled'
 ]);
 
 interface PayuOAuthTokenResponse {
@@ -73,7 +74,7 @@ export interface PayuLinkTransaction {
 
 export type PayuLinkTransactionOutcome =
   | {
-      status: 'SUCCESS' | 'FAILED';
+      status: 'SUCCESS' | 'FAILED' | 'CANCELLED';
       transactionId: string;
       mode?: string;
       message: string;
@@ -528,6 +529,26 @@ export function classifyPayuTransactions(
     return {
       status: 'PENDING',
       message: 'PayU payment is still pending confirmation.'
+    };
+  }
+
+  const cancelledTxn = [...transactions].reverse().find((txn) => {
+    const status = typeof txn?.status === 'string' ? txn.status.trim().toLowerCase() : '';
+    return status === 'usercancelled';
+  });
+
+  if (cancelledTxn) {
+    const transactionId =
+      typeof cancelledTxn.transactionId === 'string' && cancelledTxn.transactionId.trim()
+        ? cancelledTxn.transactionId.trim()
+        : typeof cancelledTxn.txnid === 'string' && cancelledTxn.txnid.trim()
+          ? cancelledTxn.txnid.trim()
+          : 'UNKNOWN';
+    return {
+      status: 'CANCELLED',
+      transactionId,
+      mode: typeof cancelledTxn.mode === 'string' ? cancelledTxn.mode.trim() : undefined,
+      message: 'Payment was cancelled.'
     };
   }
 

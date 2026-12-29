@@ -74,6 +74,17 @@ export interface CartSummary {
   free_shipping_threshold: number;
   grand_total: number;
   currency: string;
+  coupon?: {
+    coupon_code: string;
+    discount_type: 'percentage' | 'fixed' | 'shipping';
+    shipping_discount_method: 'fixed' | 'percentage' | 'free_shipping' | null;
+    discount_value: number;
+    product_discount_amount: number;
+    shipping_discount_amount: number;
+    updated_subtotal: number;
+    shipping_fee: number;
+    final_payable_amount: number;
+  };
 }
 
 export interface WishlistItem {
