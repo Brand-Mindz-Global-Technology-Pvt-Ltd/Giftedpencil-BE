@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { OrderItem } from '../types';
 import { OrderRepository } from '../repositories/orderRepository';
-import { AdminSettingsRepository } from '../repositories/adminSettingsRepository';
+
 
 export type InvoiceSource = 'online' | 'offline';
 
@@ -269,7 +269,20 @@ export class InvoiceService {
       error.statusCode = 409;
       throw error;
     }
-    const business = AdminSettingsRepository.getCompany('default');
+    const business = {
+      companyName: 'The Gifted Pencil',
+      address: 'OMR, Chennai – 600100',
+      phone: '+91 97891 58073',
+      email: 'thegiftedpencilteam@gmail.com',
+      gstin: '33ABAFT8068Q1ZH',
+      state: 'Tamil Nadu',
+      logo: null,
+      bankDetails: {
+        bankName: 'HDFC Bank',
+        accountNumber: '50200125302449',
+        ifsc: 'HDFC0010364',
+      },
+    } as const
     const customerState =
       order.delivery_address?.state ||
       (order as any).delivery_address_snapshot?.state ||
