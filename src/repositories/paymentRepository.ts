@@ -114,6 +114,23 @@ export class PaymentRepository {
   }
 
   /**
+   * Find PayU payment by merchant gateway reference (gateway_order_id or transaction_id)
+   */
+  public static async findPayuPaymentByReference(reference: string): Promise<RowDataPacket | null> {
+    const cleanRef = String(reference || '').trim();
+    if (!cleanRef) return null;
+
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT * FROM payments
+       WHERE gateway_name = 'PAYU' AND (gateway_order_id = ? OR transaction_id = ?)
+       ORDER BY id DESC LIMIT 1`,
+      [cleanRef, cleanRef]
+    );
+
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
    * Find payment by order reference or ID
    */
   public static async findByOrderReference(orderReference: string): Promise<PaymentOrder[]> {

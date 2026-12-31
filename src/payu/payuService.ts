@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import pool from '../config/db';
-import { RowDataPacket } from 'mysql2';
+import { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { CartIdentity } from '../repositories/cartRepository';
 import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
@@ -149,6 +149,43 @@ export interface PayuVerifyResult {
   amount: number;
   transaction_id?: string;
   message: string;
+}
+
+export interface PayuWebhookResult {
+  verified: boolean;
+  processed: boolean;
+  httpStatus: number;
+  code?: string;
+  status?: 'PAID' | 'FAILED' | 'CANCELLED' | 'PENDING' | 'REFUNDED';
+}
+
+function logPayuWebhookEvent(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  details: Record<string, string | number | boolean | null | undefined>
+): void {
+  const safeDetails: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (v !== undefined && v !== null) {
+      safeDetails[k] = v;
+    }
+  }
+  const line = `[PayU Webhook] ${JSON.stringify({ event, ...safeDetails })}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+function amountsMatch(actual: unknown, expected: number): boolean {
+  const num = Number(actual);
+  if (!Number.isFinite(num) || !Number.isFinite(expected)) {
+    return false;
+  }
+  return Math.round(num * 100) === Math.round(expected * 100);
 }
 
 export class PayuService {
@@ -383,9 +420,11 @@ export class PayuService {
 
     const latestPayment = payRows[0];
     const invoiceNumber = String(latestPayment.gateway_order_id || latestPayment.transaction_id || '').trim();
+    const expectedCurrency = String(latestPayment.currency || 'INR').trim().toUpperCase() || 'INR';
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
       invoiceNumber,
-      Number(latestPayment.amount)
+      Number(latestPayment.amount),
+      expectedCurrency
     );
 
     return this.applyVerifiedOutcome(latestPayment, outcome);
@@ -400,8 +439,33 @@ export class PayuService {
     outcome: PayuLinkTransactionOutcome
   ): Promise<PayuVerifyResult> {
     const orderReference = String(paymentRow.order_reference || '').trim();
-    const paymentTxnId = String(paymentRow.transaction_id || '').trim();
+    const currentStatus = String(paymentRow.payment_status || 'PENDING').trim().toUpperCase();
     const amount = Number(paymentRow.amount || 0);
+
+    // Never downgrade an already successful payment or re-finalize a refunded payment
+    if (currentStatus === 'SUCCESS') {
+      return {
+        status: 'PAID',
+        order_reference: orderReference,
+        order_status: 'Processing',
+        payment_status: 'Paid',
+        amount,
+        transaction_id: paymentRow.gateway_payment_id ? String(paymentRow.gateway_payment_id) : undefined,
+        message: 'Payment already verified.'
+      };
+    }
+
+    if (currentStatus === 'REFUNDED' || outcome.status === 'REFUNDED') {
+      return {
+        status: 'FAILED',
+        order_reference: orderReference,
+        order_status: 'Cancelled',
+        payment_status: 'REFUNDED',
+        amount,
+        transaction_id: outcome.status === 'REFUNDED' ? outcome.transactionId : undefined,
+        message: 'Refunded payment cannot be finalized as a paid order.'
+      };
+    }
 
     if (outcome.status === 'PENDING') {
       return {
@@ -420,13 +484,52 @@ export class PayuService {
 
       let finalizedOrder;
       if (snapshot?.orderData) {
-        const res = await OrderRepository.finalizePaidPayuOrderFromPayment({
-          paymentRowId: Number(paymentRow.id),
-          orderReference,
-          gatewayPaymentId: outcome.transactionId,
-          snapshot
-        });
-        finalizedOrder = res.order;
+        if (
+          snapshot.orderData.order_reference !== orderReference ||
+          !amountsMatch(snapshot.orderData.total_price, amount) ||
+          (paymentRow.user_id &&
+            snapshot.orderData.user_id &&
+            Number(paymentRow.user_id) !== Number(snapshot.orderData.user_id))
+        ) {
+          throw createServiceError(
+            'Checkout snapshot validation failed for payment finalization.',
+            400,
+            'PAYU_SNAPSHOT_MISMATCH'
+          );
+        }
+
+        try {
+          const res = await OrderRepository.finalizePaidPayuOrderFromPayment({
+            paymentRowId: Number(paymentRow.id),
+            orderReference,
+            gatewayPaymentId: outcome.transactionId,
+            snapshot
+          });
+          finalizedOrder = res.order;
+        } catch (err: any) {
+          // Preserve payment evidence without marking a successful gateway payment as FAILED
+          if (paymentRow.id && outcome.transactionId) {
+            try {
+              await pool.query(
+                `UPDATE payments
+                 SET gateway_payment_id = COALESCE(gateway_payment_id, ?),
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ? AND payment_status = 'PENDING'`,
+                [outcome.transactionId, paymentRow.id]
+              );
+            } catch {
+              // Ignore secondary evidence-update error so original finalization error surfaces
+            }
+          }
+          if (err?.code === 'PAYU_POST_PAYMENT_STOCK_SHORTAGE') {
+            throw err;
+          }
+          throw createServiceError(
+            'Payment verified, but order finalization encountered a temporary error.',
+            503,
+            'PAYU_FINALIZE_RETRYABLE_ERROR'
+          );
+        }
       } else {
         // Legacy fallback only if an existing pre-migration Pending order row exists
         finalizedOrder = await OrderRepository.updatePaymentStatus(
@@ -448,7 +551,7 @@ export class PayuService {
       }
 
       if (!finalizedOrder) {
-        throw createServiceError('Unable to finalize order after payment verification.', 500, 'PAYU_FINALIZE_FAILED');
+        throw createServiceError('Unable to finalize order after payment verification.', 503, 'PAYU_FINALIZE_FAILED');
       }
 
       return {
@@ -463,14 +566,36 @@ export class PayuService {
     }
 
     // Terminal failure: mark ONLY `payments` as FAILED; never insert into `orders`
-    await pool.query(
+    const safeGatewayPaymentId =
+      outcome.transactionId && outcome.transactionId !== 'UNKNOWN' ? outcome.transactionId : null;
+    const [failUpdate] = await pool.query<ResultSetHeader>(
       `UPDATE payments
        SET payment_status = 'FAILED',
            gateway_payment_id = COALESCE(?, gateway_payment_id),
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ? AND payment_status = 'PENDING'`,
-      [outcome.transactionId, paymentRow.id]
+      [safeGatewayPaymentId, paymentRow.id]
     );
+
+    if (failUpdate && failUpdate.affectedRows === 0 && paymentRow.id) {
+      const [latestRows] = await pool.query<RowDataPacket[]>(
+        'SELECT payment_status, gateway_payment_id FROM payments WHERE id = ? LIMIT 1',
+        [paymentRow.id]
+      );
+      if (latestRows.length > 0 && String(latestRows[0].payment_status || '').toUpperCase() === 'SUCCESS') {
+        return {
+          status: 'PAID',
+          order_reference: orderReference,
+          order_status: 'Processing',
+          payment_status: 'Paid',
+          amount,
+          transaction_id: latestRows[0].gateway_payment_id
+            ? String(latestRows[0].gateway_payment_id)
+            : undefined,
+          message: 'Payment already verified.'
+        };
+      }
+    }
 
     return {
       status: outcome.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
@@ -478,7 +603,7 @@ export class PayuService {
       order_status: 'Cancelled',
       payment_status: 'FAILED',
       amount,
-      transaction_id: outcome.transactionId,
+      transaction_id: safeGatewayPaymentId || undefined,
       message: outcome.message
     };
   }
@@ -486,43 +611,256 @@ export class PayuService {
   /**
    * Verifies PayU webhook SHA-512 signature, then confirms final status server-side.
    */
-  public static async handleWebhook(body: Record<string, unknown>): Promise<{
-    verified: boolean;
-    processed: boolean;
-    status?: 'PAID' | 'FAILED' | 'CANCELLED' | 'PENDING';
-  }> {
+  public static async handleWebhook(body: Record<string, unknown>): Promise<PayuWebhookResult> {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      logPayuWebhookEvent('warn', 'webhook_malformed_payload', { reason: 'non_object_body' });
+      return {
+        verified: false,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_MALFORMED'
+      };
+    }
+
+    const rawStatus = typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+    const rawHash = typeof body.hash === 'string' ? body.hash.trim() : '';
+    const txnid = typeof body.txnid === 'string' ? body.txnid.trim() : '';
+    const invoiceNumber =
+      typeof body.invoiceNumber === 'string' && body.invoiceNumber.trim()
+        ? body.invoiceNumber.trim()
+        : '';
+
+    logPayuWebhookEvent('info', 'webhook_received', {
+      hasHash: Boolean(rawHash),
+      hasStatus: Boolean(rawStatus),
+      hasTxnid: Boolean(txnid),
+      hasInvoiceNumber: Boolean(invoiceNumber)
+    });
+
+    if (!rawHash || !rawStatus) {
+      logPayuWebhookEvent('warn', 'webhook_malformed_payload', { reason: 'missing_hash_or_status' });
+      return {
+        verified: false,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_MALFORMED'
+      };
+    }
+
     const config = getPayuWebhookConfig();
     const signatureValid = verifyPayuWebhookHash(
       body as PayuWebhookHashFields,
-      body.hash,
+      rawHash,
       config.clientSecret,
       config.merchantKey
     );
 
     if (!signatureValid) {
-      return { verified: false, processed: false };
+      logPayuWebhookEvent('warn', 'signature_validation_failed', {
+        merchantKeyConfigured: Boolean(config.merchantKey)
+      });
+      return {
+        verified: false,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_INVALID_SIGNATURE'
+      };
     }
 
-    const txnid = typeof body.txnid === 'string' ? body.txnid.trim() : '';
-    if (!txnid) {
-      return { verified: true, processed: false };
+    const expectedMerchantId = (process.env.PAYU_MERCHANT_ID || '').trim();
+    const payloadMerchantId = typeof body.merchantId === 'string' ? body.merchantId.trim() : '';
+    if (expectedMerchantId && payloadMerchantId && payloadMerchantId !== expectedMerchantId) {
+      logPayuWebhookEvent('warn', 'merchant_mismatch', { reason: 'merchant_id_mismatch' });
+      return {
+        verified: false,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_MERCHANT_MISMATCH'
+      };
     }
 
-    const payment = await PaymentRepository.findByTransactionId(txnid);
-    if (!payment || String(payment.raw?.gateway_name || '').toUpperCase() !== 'PAYU') {
-      return { verified: true, processed: false };
+    logPayuWebhookEvent('info', 'signature_validated', { valid: true });
+
+    const lookupCandidates = Array.from(new Set([invoiceNumber, txnid].filter(Boolean)));
+    if (lookupCandidates.length === 0) {
+      logPayuWebhookEvent('warn', 'transaction_lookup_failed', { reason: 'missing_identifier' });
+      return {
+        verified: true,
+        processed: false,
+        httpStatus: 404,
+        code: 'PAYU_WEBHOOK_MISSING_IDENTIFIER'
+      };
     }
 
-    if (payment.raw.order_id && String(payment.raw.payment_status || '').toUpperCase() === 'SUCCESS') {
-      return { verified: true, processed: true, status: 'PAID' };
+    let paymentRow: RowDataPacket | Record<string, any> | null = null;
+    let lookupBy: string | undefined;
+
+    const findPayuRow = async (candidate: string): Promise<RowDataPacket | Record<string, any> | null> => {
+      const byRef = await PaymentRepository.findPayuPaymentByReference(candidate);
+      if (byRef && String(byRef.gateway_name || '').toUpperCase() === 'PAYU') {
+        return byRef;
+      }
+      const byTxn = await PaymentRepository.findByTransactionId(candidate);
+      if (byTxn?.raw && String(byTxn.raw.gateway_name || '').toUpperCase() === 'PAYU') {
+        return byTxn.raw;
+      }
+      return null;
+    };
+
+    const txnidRow = txnid ? await findPayuRow(txnid) : null;
+    const invoiceRow = invoiceNumber && invoiceNumber !== txnid ? await findPayuRow(invoiceNumber) : null;
+
+    if (txnidRow && invoiceRow && Number(txnidRow.id || 0) !== Number(invoiceRow.id || 0)) {
+      logPayuWebhookEvent('warn', 'transaction_lookup_conflict', {
+        reason: 'conflicting_txnid_and_invoiceNumber'
+      });
+      return {
+        verified: true,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_CONFLICTING_IDENTIFIERS'
+      };
     }
 
-    const invoiceNumber = String(payment.raw.gateway_order_id || txnid).trim();
+    if (txnidRow) {
+      if (invoiceNumber) {
+        const localInvoice = String(txnidRow.gateway_order_id || txnidRow.transaction_id || '').trim();
+        if (localInvoice && invoiceNumber !== localInvoice) {
+          logPayuWebhookEvent('warn', 'transaction_lookup_conflict', {
+            reason: 'unsigned_invoiceNumber_mismatch'
+          });
+          return {
+            verified: true,
+            processed: false,
+            httpStatus: 400,
+            code: 'PAYU_WEBHOOK_CONFLICTING_IDENTIFIERS'
+          };
+        }
+      }
+      paymentRow = txnidRow;
+      lookupBy = 'txnid';
+    } else if (invoiceRow) {
+      paymentRow = invoiceRow;
+      lookupBy = 'invoiceNumber';
+    }
+
+    if (!paymentRow) {
+      logPayuWebhookEvent('warn', 'transaction_lookup_failed', { reason: 'payment_not_found' });
+      return {
+        verified: true,
+        processed: false,
+        httpStatus: 404,
+        code: 'PAYU_WEBHOOK_PAYMENT_NOT_FOUND'
+      };
+    }
+
+    const orderReference = String(paymentRow.order_reference || '').trim();
+    const currentPaymentStatus = String(paymentRow.payment_status || 'PENDING').trim().toUpperCase();
+
+    logPayuWebhookEvent('info', 'transaction_lookup_matched', {
+      lookupBy,
+      paymentId: Number(paymentRow.id || 0),
+      orderReference,
+      currentPaymentStatus
+    });
+
+    const expectedCurrency = String(paymentRow.currency || 'INR').trim().toUpperCase() || 'INR';
+    const payloadCurrency = typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : '';
+    if (payloadCurrency && payloadCurrency !== expectedCurrency) {
+      logPayuWebhookEvent('warn', 'currency_mismatch', {
+        orderReference,
+        expectedCurrency,
+        payloadCurrency
+      });
+      return {
+        verified: true,
+        processed: false,
+        httpStatus: 400,
+        code: 'PAYU_WEBHOOK_CURRENCY_MISMATCH'
+      };
+    }
+
+    if (body.amount !== undefined && body.amount !== null && String(body.amount).trim() !== '') {
+      if (!amountsMatch(body.amount, Number(paymentRow.amount))) {
+        logPayuWebhookEvent('warn', 'amount_mismatch', { orderReference });
+        return {
+          verified: true,
+          processed: false,
+          httpStatus: 400,
+          code: 'PAYU_WEBHOOK_AMOUNT_MISMATCH'
+        };
+      }
+    }
+
+    if (paymentRow.order_id && currentPaymentStatus === 'SUCCESS') {
+      logPayuWebhookEvent('info', 'duplicate_webhook_handled', {
+        orderReference,
+        status: 'PAID'
+      });
+      return { verified: true, processed: true, httpStatus: 200, status: 'PAID' };
+    }
+
+    if (currentPaymentStatus === 'REFUNDED') {
+      logPayuWebhookEvent('info', 'refunded_payment_ignored', { orderReference });
+      return { verified: true, processed: true, httpStatus: 200, status: 'REFUNDED' };
+    }
+
+    const resolvedInvoiceNumber = String(
+      paymentRow.gateway_order_id || paymentRow.transaction_id || ''
+    ).trim();
+    if (!resolvedInvoiceNumber) {
+      logPayuWebhookEvent('warn', 'transaction_lookup_failed', {
+        reason: 'missing_local_invoice_number',
+        orderReference
+      });
+      return {
+        verified: true,
+        processed: false,
+        httpStatus: 404,
+        code: 'PAYU_WEBHOOK_MISSING_LOCAL_INVOICE'
+      };
+    }
+
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
-      invoiceNumber,
-      Number(payment.raw.amount)
+      resolvedInvoiceNumber,
+      Number(paymentRow.amount),
+      expectedCurrency
     );
-    const result = await this.applyVerifiedOutcome(payment.raw, outcome);
-    return { verified: true, processed: true, status: result.status };
+
+    logPayuWebhookEvent('info', 'payu_verification_result', {
+      orderReference,
+      outcomeStatus: outcome.status
+    });
+
+    if (outcome.status === 'PENDING') {
+      const isWebhookTerminal = rawStatus !== 'pending' && rawStatus !== 'in_progress' && rawStatus !== 'initiated';
+      if (isWebhookTerminal) {
+        logPayuWebhookEvent('warn', 'authoritative_status_pending_retryable', {
+          orderReference,
+          webhookStatus: rawStatus
+        });
+        return {
+          verified: true,
+          processed: false,
+          httpStatus: 503,
+          code: 'PAYU_WEBHOOK_PENDING_VERIFICATION',
+          status: 'PENDING'
+        };
+      }
+      return { verified: true, processed: true, httpStatus: 200, status: 'PENDING' };
+    }
+
+    const result = await this.applyVerifiedOutcome(paymentRow, outcome);
+    logPayuWebhookEvent('info', 'order_finalization_result', {
+      orderReference,
+      resultStatus: result.status
+    });
+
+    return {
+      verified: true,
+      processed: true,
+      httpStatus: 200,
+      status: outcome.status === 'REFUNDED' ? 'REFUNDED' : result.status
+    };
   }
 }

@@ -90,18 +90,54 @@ export class PayuController {
 
   /**
    * POST /api/payu/webhook
-   * Always responds HTTP 200 to PayU after processing/rejecting invalid signatures.
+   * Returns HTTP 200 only when the webhook event is durably handled (including safe duplicates).
+   * Returns 4xx for permanent validation/lookup failures and 502/503/504 for retryable failures.
    */
   public static webhook = async (req: Request, res: Response): Promise<void> => {
     try {
-      const result = await PayuService.handleWebhook((req.body || {}) as Record<string, unknown>);
-      if (!result.verified) {
-        console.error('[PayU Webhook] Rejected webhook with invalid SHA-512 signature.');
+      const result = await PayuService.handleWebhook((req.body ?? {}) as Record<string, unknown>);
+      if (result.httpStatus === 200) {
+        res.status(200).json({
+          status: 'ok',
+          verified: result.verified,
+          processed: result.processed
+        });
+        return;
       }
-      res.status(200).json({ status: 'ok', verified: result.verified });
+
+      res.status(result.httpStatus).json({
+        status: 'error',
+        verified: result.verified,
+        processed: result.processed,
+        code: result.code || 'PAYU_WEBHOOK_REJECTED'
+      });
     } catch (error: any) {
-      console.error('[PayU Webhook] Processing error:', error?.message || 'Unknown error');
-      res.status(200).json({ status: 'ok', verified: false });
+      const code = typeof error?.code === 'string' ? error.code : 'PAYU_WEBHOOK_PROCESSING_ERROR';
+      const isPermanentClientError =
+        error?.statusCode === 400 ||
+        error?.statusCode === 404 ||
+        error?.statusCode === 409 ||
+        error?.statusCode === 422 ||
+        code === 'PAYU_TXN_AMOUNT_MISMATCH' ||
+        code === 'PAYU_TXN_CURRENCY_MISMATCH' ||
+        code === 'PAYU_SNAPSHOT_MISMATCH';
+
+      const statusCode = isPermanentClientError
+        ? error.statusCode || 400
+        : error?.statusCode === 504
+          ? 504
+          : 503;
+
+      console.error(
+        `[PayU Webhook] ${JSON.stringify({ event: 'webhook_processing_error', statusCode, code })}`
+      );
+
+      res.status(statusCode).json({
+        status: 'error',
+        verified: false,
+        processed: false,
+        code: isPermanentClientError ? code : 'PAYU_WEBHOOK_RETRYABLE_ERROR'
+      });
     }
   };
 }

@@ -1,3 +1,5 @@
+process.env.ENV_FILE = '.env.example';
+
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import https from 'https';
@@ -69,7 +71,7 @@ test('Live PayU execution is disabled by default unless PAYU_LIVE_ENABLED=true',
 
 test('Payment link creation success and definite failure handle order/payment state safely', async () => {
   await withMockSandboxEnv(async () => {
-    const origCheckout = OrderService.checkoutOrder;
+    const origPrepare = OrderService.prepareCheckoutOrder;
     const origCreatePayment = PaymentRepository.createPayment;
     const origPoolQuery = pool.query;
     const origUpdatePaymentStatus = OrderRepository.updatePaymentStatus;
@@ -78,17 +80,18 @@ test('Payment link creation success and definite failure handle order/payment st
     const dbUpdates: string[] = [];
     const statusUpdates: Array<{ ref: string; payStatus: string; orderStatus?: string }> = [];
 
-    OrderService.checkoutOrder = async () => ({
-      success: true,
-      order: {
-        id: '101',
+    OrderService.prepareCheckoutOrder = async () => ({
+      orderData: {
         order_reference: 'TGP-1001',
-        user_id: '7',
+        user_id: 7,
         customer_name: 'Asha',
         phone: '9876543210',
         email: 'asha@example.com',
         address: '12 Main Rd',
-        delivery_address: {
+        city: 'Chennai',
+        state: 'TN',
+        pincode: '600001',
+        delivery_address_snapshot: {
           customer_name: 'Asha',
           phone: '9876543210',
           house_details: '12 Main Rd',
@@ -100,16 +103,16 @@ test('Payment link creation success and definite failure handle order/payment st
         },
         subtotal: 500,
         shipping_fee: 0,
+        shipping_discount_amount: 0,
         discount_amount: 0,
+        coupon_id: null,
+        coupon_code: null,
         total_price: 500,
-        total_quantity: 1,
         order_status: 'Pending',
         payment_status: 'Pending',
-        payment_method: 'PAYU',
-        items: [{ product_id: 1, product_name: 'Journal', price: 500, quantity: 1, total_price: 500 }],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      }
+        payment_method: 'PAYU'
+      },
+      items: [{ product_id: 1, product_name: 'Journal', price: 500, quantity: 1, total_price: 500 }]
     });
 
     PaymentRepository.createPayment = async (p) => ({
@@ -203,11 +206,10 @@ test('Payment link creation success and definite failure handle order/payment st
         PayuService.initiatePayment({ address_id: 'ADDR-1' }, '7', 'asha@example.com'),
         { code: 'PAYU_API_HTTP_ERROR', statusCode: 403 }
       );
-      assert.equal(statusUpdates.length, 1);
-      assert.deepEqual(statusUpdates[0], { ref: 'TGP-1001', payStatus: 'Failed', orderStatus: 'Cancelled' });
+      assert.equal(statusUpdates.length, 0);
       assert.ok(dbUpdates.some((s) => s.includes("payment_status = 'FAILED'")));
     } finally {
-      OrderService.checkoutOrder = origCheckout;
+      OrderService.prepareCheckoutOrder = origPrepare;
       PaymentRepository.createPayment = origCreatePayment;
       (pool as any).query = origPoolQuery;
       OrderRepository.updatePaymentStatus = origUpdatePaymentStatus;
@@ -235,7 +237,12 @@ test('Invalid webhook signature is rejected and cannot mutate payment or stock',
     );
 
     const result = await PayuService.handleWebhook({ ...fields, hash: '0'.repeat(128) });
-    assert.deepEqual(result, { verified: false, processed: false });
+    assert.deepEqual(result, {
+      verified: false,
+      processed: false,
+      httpStatus: 400,
+      code: 'PAYU_WEBHOOK_INVALID_SIGNATURE'
+    });
   });
 });
 
@@ -341,7 +348,7 @@ test('Verified success, terminal failure, duplicate webhook, pending status, and
       }
     });
 
-    (pool as any).query = async () => [[{ transaction_id: 'TGP12345', gateway_order_id: 'TGP12345' }], []];
+    (pool as any).query = async () => [[{ transaction_id: 'TGP12345', gateway_order_id: 'TGP12345', user_id: 7 }], []];
 
     PayuPaymentLinksClient.fetchTransactionDetails = async () => {
       if (fetchOutcome === 'SUCCESS') {
@@ -383,8 +390,9 @@ test('Verified success, terminal failure, duplicate webhook, pending status, and
       );
       assert.equal(controllerStatus, 200);
       assert.equal(controllerBody.data.status, 'FAILED');
-      assert.equal(currentOrderPayStatus, 'Failed');
-      assert.equal(currentOrderStatus, 'Cancelled');
+      assert.equal(controllerBody.data.payment_status, 'FAILED');
+      assert.equal(currentOrderPayStatus, 'Pending');
+      assert.equal(currentOrderStatus, 'Pending');
       assert.equal(stockDeductionCount, 0);
 
       // 3. Verified success marks Paid and deducts stock exactly once

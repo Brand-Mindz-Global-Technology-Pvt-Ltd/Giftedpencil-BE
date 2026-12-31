@@ -13,12 +13,12 @@ const MAX_RESPONSE_BYTES = 1_048_576;
 export const MAX_PAYU_INVOICE_NUMBER_LENGTH = 25;
 
 const PAYU_SUCCESS_STATUSES = new Set(['success', 'captured', 'paid', 'settled']);
+const PAYU_REFUND_STATUSES = new Set(['refund', 'refunded', 'auto_refund', 'chargeback']);
 const PAYU_TERMINAL_FAILURE_STATUSES = new Set([
   'failure',
   'failed',
   'bounced',
   'dropped',
-  'auto_refund',
   'rejected',
   'declined',
   'usercancelled'
@@ -74,7 +74,7 @@ export interface PayuLinkTransaction {
 
 export type PayuLinkTransactionOutcome =
   | {
-      status: 'SUCCESS' | 'FAILED' | 'CANCELLED';
+      status: 'SUCCESS' | 'FAILED' | 'CANCELLED' | 'REFUNDED';
       transactionId: string;
       mode?: string;
       message: string;
@@ -444,7 +444,17 @@ async function requestJson<T>(
 
 function amountMatches(actual: unknown, expected: number): boolean {
   const numericAmount = Number(actual);
-  return Number.isFinite(numericAmount) && Math.abs(numericAmount - expected) <= 0.01;
+  if (!Number.isFinite(numericAmount) || !Number.isFinite(expected)) {
+    return false;
+  }
+  return Math.round(numericAmount * 100) === Math.round(expected * 100);
+}
+
+function currencyMatches(actual: unknown, expectedCurrency: string): boolean {
+  if (actual === undefined || actual === null || String(actual).trim() === '') {
+    return true;
+  }
+  return String(actual).trim().toUpperCase() === expectedCurrency.trim().toUpperCase();
 }
 
 function extractTransactions(payload: Record<string, unknown>): {
@@ -472,7 +482,8 @@ function extractTransactions(payload: Record<string, unknown>): {
 
 export function classifyPayuTransactions(
   payload: unknown,
-  expectedAmount: number
+  expectedAmount: number,
+  expectedCurrency = 'INR'
 ): PayuLinkTransactionOutcome {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw createClientError('PayU transaction response is invalid.', 'PAYU_TXNS_INVALID_RESPONSE');
@@ -510,7 +521,21 @@ export function classifyPayuTransactions(
             ? txn.mihpayid.trim()
             : '';
 
-    if (PAYU_SUCCESS_STATUSES.has(status) && transactionId && amountMatches(txn.amount, expectedAmount)) {
+    if (PAYU_SUCCESS_STATUSES.has(status) && transactionId) {
+      if (!amountMatches(txn.amount, expectedAmount)) {
+        throw createClientError(
+          'PayU transaction amount does not match expected order amount.',
+          'PAYU_TXN_AMOUNT_MISMATCH',
+          400
+        );
+      }
+      if (!currencyMatches((txn as Record<string, unknown>).currency, expectedCurrency)) {
+        throw createClientError(
+          'PayU transaction currency does not match expected order currency.',
+          'PAYU_TXN_CURRENCY_MISMATCH',
+          400
+        );
+      }
       return {
         status: 'SUCCESS',
         transactionId,
@@ -518,6 +543,28 @@ export function classifyPayuTransactions(
         message: 'Payment verified successfully with PayU.'
       };
     }
+  }
+
+  const refundedTxn = [...transactions].reverse().find((txn) => {
+    const status = typeof txn?.status === 'string' ? txn.status.trim().toLowerCase() : '';
+    return PAYU_REFUND_STATUSES.has(status);
+  });
+
+  if (refundedTxn) {
+    const transactionId =
+      typeof refundedTxn.transactionId === 'string' && refundedTxn.transactionId.trim()
+        ? refundedTxn.transactionId.trim()
+        : typeof refundedTxn.txnid === 'string' && refundedTxn.txnid.trim()
+          ? refundedTxn.txnid.trim()
+          : typeof refundedTxn.mihpayid === 'string' && refundedTxn.mihpayid.trim()
+            ? refundedTxn.mihpayid.trim()
+            : 'UNKNOWN';
+    return {
+      status: 'REFUNDED',
+      transactionId,
+      mode: typeof refundedTxn.mode === 'string' ? refundedTxn.mode.trim() : undefined,
+      message: 'Payment was refunded on PayU.'
+    };
   }
 
   const hasNonTerminal = transactions.some((txn) => {
@@ -623,7 +670,8 @@ export class PayuPaymentLinksClient {
 
   public static async fetchTransactionDetails(
     invoiceNumber: string,
-    expectedAmount: number
+    expectedAmount: number,
+    expectedCurrency = 'INR'
   ): Promise<PayuLinkTransactionOutcome> {
     const rawInvoice = String(invoiceNumber || '').trim();
     if (!rawInvoice) {
@@ -633,6 +681,6 @@ export class PayuPaymentLinksClient {
     const config = getPayuPaymentLinksConfig();
     const path = `/payment-links/${encodeURIComponent(cleanInvoiceNumber)}/txns?pageSize=10`;
     const response = await requestJson<Record<string, unknown>>(config, path, 'GET');
-    return classifyPayuTransactions(response, expectedAmount);
+    return classifyPayuTransactions(response, expectedAmount, expectedCurrency);
   }
 }
