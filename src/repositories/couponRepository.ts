@@ -441,7 +441,7 @@ export class CouponRepository {
         );
 
         await connection.query(
-          `INSERT INTO coupon_usage (coupon_id, user_id, order_id, discount_applied)
+          `INSERT INTO coupon_usage (coupon_id, user_id, order_id, discount_amount)
            VALUES (?, ?, ?, ?)`,
           [params.couponId, params.userId, params.orderId, params.discountApplied]
         );
