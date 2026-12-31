@@ -424,7 +424,8 @@ export class PayuService {
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
       invoiceNumber,
       Number(latestPayment.amount),
-      expectedCurrency
+      expectedCurrency,
+      { paymentCreatedAt: latestPayment.created_at }
     );
 
     return this.applyVerifiedOutcome(latestPayment, outcome);
@@ -824,7 +825,8 @@ export class PayuService {
     const outcome = await PayuPaymentLinksClient.fetchTransactionDetails(
       resolvedInvoiceNumber,
       Number(paymentRow.amount),
-      expectedCurrency
+      expectedCurrency,
+      { paymentCreatedAt: paymentRow.created_at }
     );
 
     logPayuWebhookEvent('info', 'payu_verification_result', {

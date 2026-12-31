@@ -64,6 +64,7 @@ export interface PayuPaymentLinkResult {
 
 export interface PayuLinkTransaction {
   amount?: number | string;
+  settledAmount?: number | string;
   status?: string;
   transactionId?: string;
   txnid?: string;
@@ -522,7 +523,11 @@ export function classifyPayuTransactions(
             : '';
 
     if (PAYU_SUCCESS_STATUSES.has(status) && transactionId) {
-      if (!amountMatches(txn.amount, expectedAmount)) {
+      const txnAmount =
+        txn.amount !== undefined && txn.amount !== null && String(txn.amount).trim() !== ''
+          ? txn.amount
+          : txn.settledAmount;
+      if (!amountMatches(txnAmount, expectedAmount)) {
         throw createClientError(
           'PayU transaction amount does not match expected order amount.',
           'PAYU_TXN_AMOUNT_MISMATCH',
@@ -615,6 +620,41 @@ export function classifyPayuTransactions(
   };
 }
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_FALLBACK_WINDOW_DAYS = 30;
+
+function formatIstDateYyyyMmDd(ms: number): string {
+  const ist = new Date(ms + IST_OFFSET_MS);
+  const year = ist.getUTCFullYear();
+  const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(ist.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function buildPayuTxnsDateWindow(
+  paymentCreatedAt?: Date | string | null,
+  nowMs: number = Date.now()
+): { dateFrom: string; dateTo: string } {
+  let startMs: number | null = null;
+  if (paymentCreatedAt !== undefined && paymentCreatedAt !== null && String(paymentCreatedAt).trim() !== '') {
+    const parsed = paymentCreatedAt instanceof Date ? paymentCreatedAt.getTime() : Date.parse(String(paymentCreatedAt));
+    if (Number.isFinite(parsed)) {
+      startMs = parsed - ONE_DAY_MS;
+    }
+  }
+
+  if (startMs === null) {
+    startMs = nowMs - DEFAULT_FALLBACK_WINDOW_DAYS * ONE_DAY_MS;
+  }
+
+  const endMs = Math.max(nowMs + ONE_DAY_MS, startMs + ONE_DAY_MS);
+  return {
+    dateFrom: formatIstDateYyyyMmDd(startMs),
+    dateTo: formatIstDateYyyyMmDd(endMs)
+  };
+}
+
 export class PayuPaymentLinksClient {
   public static async createPaymentLink(
     payload: PayuPaymentLinkRequest
@@ -671,7 +711,8 @@ export class PayuPaymentLinksClient {
   public static async fetchTransactionDetails(
     invoiceNumber: string,
     expectedAmount: number,
-    expectedCurrency = 'INR'
+    expectedCurrency = 'INR',
+    options?: { paymentCreatedAt?: Date | string | null }
   ): Promise<PayuLinkTransactionOutcome> {
     const rawInvoice = String(invoiceNumber || '').trim();
     if (!rawInvoice) {
@@ -679,7 +720,13 @@ export class PayuPaymentLinksClient {
     }
     const cleanInvoiceNumber = formatPayuInvoiceNumber(rawInvoice);
     const config = getPayuPaymentLinksConfig();
-    const path = `/payment-links/${encodeURIComponent(cleanInvoiceNumber)}/txns?pageSize=10`;
+    const { dateFrom, dateTo } = buildPayuTxnsDateWindow(options?.paymentCreatedAt);
+    const query = new URLSearchParams({
+      pageSize: '10',
+      dateFrom,
+      dateTo
+    }).toString();
+    const path = `/payment-links/${encodeURIComponent(cleanInvoiceNumber)}/txns?${query}`;
     const response = await requestJson<Record<string, unknown>>(config, path, 'GET');
     return classifyPayuTransactions(response, expectedAmount, expectedCurrency);
   }

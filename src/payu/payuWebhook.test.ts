@@ -1,6 +1,8 @@
 process.env.ENV_FILE = '.env.example';
 
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import https from 'https';
 import { test } from 'node:test';
 import pool from '../config/db';
 import { OrderRepository } from '../repositories/orderRepository';
@@ -8,6 +10,7 @@ import { PaymentRepository } from '../repositories/paymentRepository';
 import { PayuController } from './payuController';
 import { computePayuWebhookHash } from './payuHash';
 import {
+  buildPayuTxnsDateWindow,
   classifyPayuTransactions,
   PayuPaymentLinksClient,
   resetPayuTokenCacheForTests
@@ -433,6 +436,134 @@ test('PayU webhook: success (customer closes browser), invoiceNumber mapping, du
   });
 });
 
+test('PayU fetchTransactionDetails: dateFrom/dateTo window, older payments, timezone boundaries, pagination, and API errors', async () => {
+  await withIsolatedPayuEnv(async () => {
+    // 1. Older payment (> 30 days) uses original creation date - 1 day
+    const oldWin = buildPayuTxnsDateWindow('2026-08-01T10:00:00.000Z', Date.parse('2026-12-31T10:00:00.000Z'));
+    assert.equal(oldWin.dateFrom, '2026-07-31');
+    assert.equal(oldWin.dateTo, '2027-01-01');
+
+    // 2. Timezone boundary: 2026-12-30T20:00:00Z is 2026-12-31 01:30 IST -> -1 day = 2026-12-30
+    const tzWin = buildPayuTxnsDateWindow('2026-12-30T20:00:00.000Z', Date.parse('2026-12-31T01:00:00.000Z'));
+    assert.equal(tzWin.dateFrom, '2026-12-30');
+    assert.equal(tzWin.dateTo, '2027-01-01');
+
+    // 3. Pagination (pages > 1) and empty result return PENDING, never FAILED
+    assert.equal(
+      classifyPayuTransactions({ status: 0, result: { pages: 2, data: [] } }, 100, 'INR').status,
+      'PENDING'
+    );
+    assert.equal(
+      classifyPayuTransactions({ status: 0, result: [] }, 100, 'INR').status,
+      'PENDING'
+    );
+
+    // 3b. Live PayU /txns response uses settledAmount when amount is omitted
+    const settledOutcome = classifyPayuTransactions(
+      {
+        status: 0,
+        result: {
+          pages: 1,
+          data: [
+            {
+              createdOn: '2026-12-31 14:31:32.0',
+              transactionId: '32608804967',
+              merchantReferenceId: '86829428',
+              paymentId: 86829428,
+              settledAmount: 100,
+              status: 'success',
+              mode: 'UPI'
+            }
+          ]
+        }
+      },
+      100,
+      'INR'
+    );
+    assert.equal(settledOutcome.status, 'SUCCESS');
+    if (settledOutcome.status === 'SUCCESS') {
+      assert.equal(settledOutcome.transactionId, '32608804967');
+      assert.equal(settledOutcome.mode, 'UPI');
+    }
+
+    // 4. HTTP request includes pageSize, dateFrom, dateTo and surfaces PayU HTTP 400 errors
+    const origHttpsRequest = https.request;
+    const requestedPaths: string[] = [];
+    let txnsHttpStatus = 200;
+
+    (https as unknown as { request: typeof https.request }).request = ((options: any, cb: any) => {
+      const reqEmitter = new EventEmitter() as any;
+      reqEmitter.write = () => {};
+      reqEmitter.setTimeout = () => {};
+      reqEmitter.destroy = () => {};
+      reqEmitter.end = () => {
+        const path = String(options.path || '');
+        requestedPaths.push(path);
+        const resEmitter = new EventEmitter() as any;
+        resEmitter.destroy = () => {};
+        if (path === '/oauth/token') {
+          resEmitter.statusCode = 200;
+          cb(resEmitter);
+          process.nextTick(() => {
+            resEmitter.emit(
+              'data',
+              Buffer.from(
+                JSON.stringify({
+                  access_token: 'mock-tok',
+                  token_type: 'Bearer',
+                  expires_in: 3600,
+                  scope: 'create_payment_links update_payment_links read_payment_links'
+                }),
+                'utf8'
+              )
+            );
+            resEmitter.emit('end');
+          });
+        } else {
+          resEmitter.statusCode = txnsHttpStatus;
+          cb(resEmitter);
+          const payload =
+            txnsHttpStatus === 200
+              ? {
+                  status: 0,
+                  result: [{ status: 'success', transactionId: '32608804967', amount: 100 }]
+                }
+              : { status: -1, message: 'Bad Request' };
+          process.nextTick(() => {
+            resEmitter.emit('data', Buffer.from(JSON.stringify(payload), 'utf8'));
+            resEmitter.emit('end');
+          });
+        }
+      };
+      return reqEmitter;
+    }) as typeof https.request;
+
+    try {
+      const ok = await PayuPaymentLinksClient.fetchTransactionDetails('TGPMYBC41NR23FD0D44FBF7', 100, 'INR', {
+        paymentCreatedAt: '2026-12-31T09:00:00.000Z'
+      });
+      assert.equal(ok.status, 'SUCCESS');
+      if (ok.status === 'SUCCESS') {
+        assert.equal(ok.transactionId, '32608804967');
+      }
+
+      const txnsPath = requestedPaths.find((p) => p.includes('/txns?')) || '';
+      const parsedQuery = new URLSearchParams(txnsPath.split('?')[1] || '');
+      assert.equal(parsedQuery.get('pageSize'), '10');
+      assert.equal(parsedQuery.get('dateFrom'), '2026-12-30');
+      assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(parsedQuery.get('dateTo') || ''));
+
+      txnsHttpStatus = 400;
+      await assert.rejects(
+        PayuPaymentLinksClient.fetchTransactionDetails('TGPMYBC41NR23FD0D44FBF7', 100, 'INR'),
+        { code: 'PAYU_API_HTTP_ERROR', statusCode: 400 }
+      );
+    } finally {
+      https.request = origHttpsRequest;
+    }
+  });
+});
+
 test('PayU webhook: failed, customer-cancelled, pending, temporary API/DB failures, safe retry, stock shortage, and recovery', async () => {
   await withIsolatedPayuEnv(async () => {
     const origFindRef = PaymentRepository.findPayuPaymentByReference;
@@ -650,6 +781,134 @@ test('PayU webhook: failed, customer-cancelled, pending, temporary API/DB failur
       OrderRepository.finalizePaidPayuOrderFromPayment = origFinalize;
       PayuPaymentLinksClient.fetchTransactionDetails = origFetchTxns;
       (pool as any).query = origPoolQuery;
+    }
+  });
+});
+
+test('PayU fetchTransactionDetails: dateFrom/dateTo window, older payments, timezone boundaries, pagination, and API errors', async () => {
+  await withIsolatedPayuEnv(async () => {
+    // 1. Older payment (> 30 days) uses original creation date - 1 day
+    const oldWin = buildPayuTxnsDateWindow('2026-08-01T10:00:00.000Z', Date.parse('2026-12-31T10:00:00.000Z'));
+    assert.equal(oldWin.dateFrom, '2026-07-31');
+    assert.equal(oldWin.dateTo, '2027-01-01');
+
+    // 2. Timezone boundary: 2026-12-30T20:00:00Z is 2026-12-31 01:30 IST -> -1 day = 2026-12-30
+    const tzWin = buildPayuTxnsDateWindow('2026-12-30T20:00:00.000Z', Date.parse('2026-12-31T01:00:00.000Z'));
+    assert.equal(tzWin.dateFrom, '2026-12-30');
+    assert.equal(tzWin.dateTo, '2027-01-01');
+
+    // 3. Pagination (pages > 1) and empty result return PENDING, never FAILED
+    assert.equal(
+      classifyPayuTransactions({ status: 0, result: { pages: 2, data: [] } }, 100, 'INR').status,
+      'PENDING'
+    );
+    assert.equal(
+      classifyPayuTransactions({ status: 0, result: [] }, 100, 'INR').status,
+      'PENDING'
+    );
+
+    // 3b. Live PayU /txns response uses settledAmount when amount is omitted
+    const settledOutcome = classifyPayuTransactions(
+      {
+        status: 0,
+        result: {
+          pages: 1,
+          data: [
+            {
+              createdOn: '2026-12-31 14:31:32.0',
+              transactionId: '32608804967',
+              merchantReferenceId: '86829428',
+              paymentId: 86829428,
+              settledAmount: 100,
+              status: 'success',
+              mode: 'UPI'
+            }
+          ]
+        }
+      },
+      100,
+      'INR'
+    );
+    assert.equal(settledOutcome.status, 'SUCCESS');
+    if (settledOutcome.status === 'SUCCESS') {
+      assert.equal(settledOutcome.transactionId, '32608804967');
+      assert.equal(settledOutcome.mode, 'UPI');
+    }
+
+    // 4. HTTP request includes pageSize, dateFrom, dateTo and surfaces PayU HTTP 400 errors
+    const origHttpsRequest = https.request;
+    const requestedPaths: string[] = [];
+    let txnsHttpStatus = 200;
+
+    (https as unknown as { request: typeof https.request }).request = ((options: any, cb: any) => {
+      const reqEmitter = new EventEmitter() as any;
+      reqEmitter.write = () => {};
+      reqEmitter.setTimeout = () => {};
+      reqEmitter.destroy = () => {};
+      reqEmitter.end = () => {
+        const path = String(options.path || '');
+        requestedPaths.push(path);
+        const resEmitter = new EventEmitter() as any;
+        resEmitter.destroy = () => {};
+        if (path === '/oauth/token') {
+          resEmitter.statusCode = 200;
+          cb(resEmitter);
+          process.nextTick(() => {
+            resEmitter.emit(
+              'data',
+              Buffer.from(
+                JSON.stringify({
+                  access_token: 'mock-tok',
+                  token_type: 'Bearer',
+                  expires_in: 3600,
+                  scope: 'create_payment_links update_payment_links read_payment_links'
+                }),
+                'utf8'
+              )
+            );
+            resEmitter.emit('end');
+          });
+        } else {
+          resEmitter.statusCode = txnsHttpStatus;
+          cb(resEmitter);
+          const payload =
+            txnsHttpStatus === 200
+              ? {
+                  status: 0,
+                  result: [{ status: 'success', transactionId: '32608804967', amount: 100 }]
+                }
+              : { status: -1, message: 'Bad Request' };
+          process.nextTick(() => {
+            resEmitter.emit('data', Buffer.from(JSON.stringify(payload), 'utf8'));
+            resEmitter.emit('end');
+          });
+        }
+      };
+      return reqEmitter;
+    }) as typeof https.request;
+
+    try {
+      const ok = await PayuPaymentLinksClient.fetchTransactionDetails('TGPMYBC41NR23FD0D44FBF7', 100, 'INR', {
+        paymentCreatedAt: '2026-12-31T09:00:00.000Z'
+      });
+      assert.equal(ok.status, 'SUCCESS');
+      if (ok.status === 'SUCCESS') {
+        assert.equal(ok.transactionId, '32608804967');
+      }
+
+      const txnsPath = requestedPaths.find((p) => p.includes('/txns?')) || '';
+      const parsedQuery = new URLSearchParams(txnsPath.split('?')[1] || '');
+      assert.equal(parsedQuery.get('pageSize'), '10');
+      assert.equal(parsedQuery.get('dateFrom'), '2026-12-30');
+      assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(parsedQuery.get('dateTo') || ''));
+
+      txnsHttpStatus = 400;
+      await assert.rejects(
+        PayuPaymentLinksClient.fetchTransactionDetails('TGPMYBC41NR23FD0D44FBF7', 100, 'INR'),
+        { code: 'PAYU_API_HTTP_ERROR', statusCode: 400 }
+      );
+    } finally {
+      https.request = origHttpsRequest;
     }
   });
 });
