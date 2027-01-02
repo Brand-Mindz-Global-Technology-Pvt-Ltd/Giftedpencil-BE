@@ -5,6 +5,7 @@ import { CartIdentity } from '../repositories/cartRepository';
 import { OrderRepository } from '../repositories/orderRepository';
 import { PaymentRepository } from '../repositories/paymentRepository';
 import { OrderService } from '../services/orderService';
+import { OrderNotificationService } from '../services/orderNotificationService';
 import { CouponService } from '../services/couponService';
 import { OrderItem } from '../types';
 import { getPayuPaymentLinksConfig, getPayuWebhookConfig, PayuPaymentLinksConfig } from './payuConfig';
@@ -484,6 +485,7 @@ export class PayuService {
       const snapshot = rawParsed.checkout_snapshot as PreparedCheckoutSnapshot | undefined;
 
       let finalizedOrder;
+      let shouldNotifyAdmin = false;
       if (snapshot?.orderData) {
         if (
           snapshot.orderData.order_reference !== orderReference ||
@@ -507,6 +509,7 @@ export class PayuService {
             snapshot
           });
           finalizedOrder = res.order;
+          shouldNotifyAdmin = !res.alreadyFinalized;
         } catch (err: any) {
           // Preserve payment evidence without marking a successful gateway payment as FAILED
           if (paymentRow.id && outcome.transactionId) {
@@ -533,6 +536,7 @@ export class PayuService {
         }
       } else {
         // Legacy fallback only if an existing pre-migration Pending order row exists
+        const priorPayStatus = String(paymentRow.payment_status || '').trim().toUpperCase();
         finalizedOrder = await OrderRepository.updatePaymentStatus(
           orderReference,
           'Paid',
@@ -549,10 +553,18 @@ export class PayuService {
            WHERE id = ? AND payment_status <> 'SUCCESS'`,
           [finalizedOrder?.id ? Number(finalizedOrder.id) : null, outcome.transactionId, paymentRow.id]
         );
+        shouldNotifyAdmin = priorPayStatus !== 'SUCCESS';
       }
 
       if (!finalizedOrder) {
         throw createServiceError('Unable to finalize order after payment verification.', 503, 'PAYU_FINALIZE_FAILED');
+      }
+
+      if (shouldNotifyAdmin) {
+        // Dispatch asynchronously post-commit so SMTP latency/failure never delays or fails PayU verify/webhook
+        void OrderNotificationService.notifyNewOrder(finalizedOrder, {
+          payuTransactionId: outcome.transactionId
+        }).catch(() => {});
       }
 
       return {

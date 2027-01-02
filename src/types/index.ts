@@ -10,6 +10,7 @@ export interface Product {
   price: number;
   original_price?: number;
   discount?: string;
+  short_description?: string;
   description: string;
   image: string;
   images?: string[];
@@ -17,6 +18,7 @@ export interface Product {
   in_stock: boolean;
   category: string;
   features?: string[];
+  whats_inside?: string[];
   specifications?: Record<string, string>;
   is_active: boolean;
   created_at: string;
@@ -32,6 +34,7 @@ export interface AdminProductInput {
   discount?: string;
   stock_quantity?: number;
   stock?: number;
+  short_description?: string | null;
   description?: string;
   image?: string;
   images?: string[];
@@ -39,6 +42,7 @@ export interface AdminProductInput {
   category_id?: number | null;
   subCategory?: string;
   features?: string[];
+  whats_inside?: string[];
   specifications?: Record<string, string>;
   is_active?: boolean;
 }

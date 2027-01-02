@@ -113,10 +113,15 @@ export class AdminProductController {
         } catch {}
       }
 
-      // Handle features & specifications
+      // Handle features, whats_inside & specifications
       let features: string[] = [];
       if (body.features) {
         features = typeof body.features === 'string' ? JSON.parse(body.features) : body.features;
+      }
+
+      let whatsInside: string[] = [];
+      if (body.whats_inside) {
+        whatsInside = typeof body.whats_inside === 'string' ? JSON.parse(body.whats_inside) : body.whats_inside;
       }
 
       let specifications: Record<string, string> = {};
@@ -136,6 +141,7 @@ export class AdminProductController {
         discount: body.discount || undefined,
         stock_quantity: Number(body.stock_quantity ?? body.stock ?? 0),
         stock: Number(body.stock ?? body.stock_quantity ?? 0),
+        short_description: body.short_description ? String(body.short_description).trim() : undefined,
         description: body.description ? String(body.description).trim() : '',
         image: body.image || images[0] || (images.length > 0 ? images[0] : null as any),
         images,
@@ -143,6 +149,7 @@ export class AdminProductController {
         category_id: body.category_id != null ? Number(body.category_id) : undefined,
         subCategory: body.subCategory || undefined,
         features: Array.isArray(features) ? features.map(f => String(f).trim()).filter(Boolean) : [],
+        whats_inside: Array.isArray(whatsInside) ? whatsInside.map(w => String(w).trim()).filter(Boolean) : [],
         specifications: typeof specifications === 'object' ? specifications : undefined,
         is_active: body.is_active !== undefined ? Boolean(body.is_active) : true
       };
@@ -246,10 +253,24 @@ export class AdminProductController {
 
       let featuresVal: string[] | undefined = undefined;
       if (body.features !== undefined) {
-        featuresVal = Array.isArray(body.features)
-          ? body.features.map((f: any) => String(f).trim()).filter(Boolean)
+        const parsedFeatures = typeof body.features === 'string' ? JSON.parse(body.features) : body.features;
+        featuresVal = Array.isArray(parsedFeatures)
+          ? parsedFeatures.map((f: any) => String(f).trim()).filter(Boolean)
           : [];
       }
+
+      let whatsInsideVal: string[] | undefined = undefined;
+      if (body.whats_inside !== undefined) {
+        const parsedWhatsInside = typeof body.whats_inside === 'string' ? JSON.parse(body.whats_inside) : body.whats_inside;
+        whatsInsideVal = Array.isArray(parsedWhatsInside)
+          ? parsedWhatsInside.map((w: any) => String(w).trim()).filter(Boolean)
+          : [];
+      }
+
+      const shortDescriptionVal =
+        body.short_description !== undefined
+          ? (body.short_description && String(body.short_description).trim() ? String(body.short_description).trim() : null)
+          : undefined;
 
       const input: AdminProductUpdateInput = {
         name: body.name || body.productName,
@@ -261,10 +282,12 @@ export class AdminProductController {
         discount: body.discount,
         stock_quantity: body.stock_quantity !== undefined ? Number(body.stock_quantity) : (body.stock !== undefined ? Number(body.stock) : undefined),
         stock: body.stock !== undefined ? Number(body.stock) : undefined,
+        short_description: shortDescriptionVal,
         description: body.description !== undefined ? String(body.description).trim() : undefined,
         image: body.image,
         images,
         features: featuresVal,
+        whats_inside: whatsInsideVal,
         category: body.category,
         category_id: body.category_id !== undefined ? (body.category_id ? Number(body.category_id) : null) : undefined,
         subCategory: body.subCategory,

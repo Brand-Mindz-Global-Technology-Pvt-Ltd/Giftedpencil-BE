@@ -3,6 +3,7 @@ import { RowDataPacket, ResultSetHeader } from 'mysql2';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
 import { CouponRepository, wrapSchemaUnavailableError } from './couponRepository';
 import { ONLINE_SHIPPING_FEE } from '../config/shipping';
+import { OrderNotificationService } from '../services/orderNotificationService';
 
 export interface CreateOrderParams {
   order_reference: string;
@@ -291,9 +292,17 @@ export class OrderRepository {
         }
       }
 
-      await connection.commit();
+      if (String(orderData.payment_method || '').trim().toUpperCase() === 'COD') {
+        await OrderNotificationService.enqueueInTransaction(connection, {
+          id: orderId,
+          order_reference: orderData.order_reference,
+          payment_method: orderData.payment_method,
+          payment_status: orderData.payment_status,
+          order_status: orderData.order_status
+        });
+      }
 
-      // Retrieve newly created order
+      await connection.commit();
       const [orderRows] = await pool.query<RowDataPacket[]>(
         'SELECT * FROM orders WHERE id = ? LIMIT 1',
         [orderId]
@@ -520,6 +529,16 @@ export class OrderRepository {
          WHERE id = ?`,
         [paymentStatus, paymentId || null, finalOrderStatus, lockedOrder.id]
       );
+
+      if (isTransitionToPaid) {
+        await OrderNotificationService.enqueueInTransaction(connection, {
+          id: Number(lockedOrder.id),
+          order_reference: String(lockedOrder.order_reference || idOrRef),
+          payment_method: String(lockedOrder.payment_method || 'PAYU'),
+          payment_status: paymentStatus,
+          order_status: finalOrderStatus
+        });
+      }
 
       await connection.commit();
     } catch (error) {
@@ -804,6 +823,15 @@ export class OrderRepository {
              WHERE id = ?`,
             [finalizedOrderId, params.gatewayPaymentId || null, lockedPayment.id]
           );
+
+          // 9. Enqueue durable admin notification inside transaction (closes post-commit crash gap)
+          await OrderNotificationService.enqueueInTransaction(connection, {
+            id: finalizedOrderId,
+            order_reference: params.orderReference,
+            payment_method: od.payment_method || 'PAYU',
+            payment_status: 'Paid',
+            order_status: 'Processing'
+          });
 
           await connection.commit();
         }

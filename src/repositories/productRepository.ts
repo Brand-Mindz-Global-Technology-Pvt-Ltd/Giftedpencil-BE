@@ -20,6 +20,13 @@ export function mapProductRow(row: any): Product {
     features = [];
   }
 
+  let whatsInside: string[] = [];
+  try {
+    whatsInside = typeof row.whats_inside === 'string' ? JSON.parse(row.whats_inside) : (Array.isArray(row.whats_inside) ? row.whats_inside : []);
+  } catch {
+    whatsInside = [];
+  }
+
   let specifications: Record<string, string> = {};
   try {
     specifications = typeof row.specifications === 'string' 
@@ -39,6 +46,7 @@ export function mapProductRow(row: any): Product {
     price: Number(row.price),
     original_price: row.original_price != null ? Number(row.original_price) : undefined,
     discount: row.discount || undefined,
+    short_description: row.short_description ? String(row.short_description) : undefined,
     description: row.description || '',
     image: row.image || (images[0] || 'product-1.png'),
     images,
@@ -46,6 +54,7 @@ export function mapProductRow(row: any): Product {
     in_stock: stock > 0,
     category: row.category || 'Journals',
     features,
+    whats_inside: whatsInside,
     specifications,
     is_active: Boolean(row.is_active),
     created_at: row.created_at instanceof Date 
@@ -72,6 +81,13 @@ export function mapAdminProductRow(row: any): any {
     features = [];
   }
 
+  let whatsInside: string[] = [];
+  try {
+    whatsInside = typeof row.whats_inside === 'string' ? JSON.parse(row.whats_inside) : (Array.isArray(row.whats_inside) ? row.whats_inside : []);
+  } catch {
+    whatsInside = [];
+  }
+
   let specifications: Record<string, string> = {};
   try {
     specifications = typeof row.specifications === 'string' 
@@ -95,6 +111,7 @@ export function mapAdminProductRow(row: any): any {
     oldPrice: row.original_price != null ? Number(row.original_price) : undefined,
     original_price: row.original_price != null ? Number(row.original_price) : undefined,
     discount: row.discount || '',
+    short_description: row.short_description ? String(row.short_description) : '',
     description: row.description || '',
     image: row.image || (images[0] || 'product-1.png'),
     images,
@@ -108,6 +125,7 @@ export function mapAdminProductRow(row: any): any {
     rating: 5,
     sales: Number(row.sales ?? row.total_sold ?? 0),
     features,
+    whats_inside: whatsInside,
     specifications,
     is_active: Boolean(row.is_active),
     created_at: row.created_at instanceof Date 
@@ -502,8 +520,9 @@ export class ProductRepository {
       imagesArr = [mainImage];
     }
 
-    // Format features & specifications
+    // Format features, whats_inside & specifications
     const featuresJson = input.features && input.features.length > 0 ? JSON.stringify(input.features) : null;
+    const whatsInsideJson = input.whats_inside && input.whats_inside.length > 0 ? JSON.stringify(input.whats_inside) : null;
     const specificationsJson = input.specifications && Object.keys(input.specifications).length > 0 ? JSON.stringify(input.specifications) : null;
     const imagesJson = imagesArr.length > 0 ? JSON.stringify(imagesArr) : null;
 
@@ -513,12 +532,13 @@ export class ProductRepository {
       : (input.oldPrice != null && !isNaN(Number(input.oldPrice)) ? Number(input.oldPrice) : null);
     const stockQuantity = Number(input.stock_quantity ?? input.stock ?? 0);
     const isActive = input.is_active !== undefined ? (input.is_active ? 1 : 0) : 1;
+    const shortDescription = input.short_description ? String(input.short_description).trim() : null;
 
     const sql = `
       INSERT INTO products (
-        name, slug, category_id, subtitle, price, original_price, discount,
-        stock_quantity, description, image, images, features, specifications, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        name, slug, category_id, subtitle, short_description, price, original_price, discount,
+        stock_quantity, description, image, images, features, whats_inside, specifications, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     const [result] = await pool.query<any>(sql, [
@@ -526,6 +546,7 @@ export class ProductRepository {
       input.slug ? input.slug.trim().toLowerCase() : '',
       categoryId,
       input.subtitle || null,
+      shortDescription,
       price,
       originalPrice,
       input.discount || null,
@@ -534,6 +555,7 @@ export class ProductRepository {
       mainImage,
       imagesJson,
       featuresJson,
+      whatsInsideJson,
       specificationsJson,
       isActive
     ]);
@@ -571,6 +593,11 @@ export class ProductRepository {
     if (input.subtitle !== undefined) {
       updates.push('subtitle = ?');
       values.push(input.subtitle || null);
+    }
+
+    if (input.short_description !== undefined) {
+      updates.push('short_description = ?');
+      values.push(input.short_description ? String(input.short_description).trim() : null);
     }
 
     if (input.price !== undefined) {
@@ -629,6 +656,11 @@ export class ProductRepository {
     if (input.features !== undefined) {
       updates.push('features = ?');
       values.push(Array.isArray(input.features) && input.features.length > 0 ? JSON.stringify(input.features) : null);
+    }
+
+    if (input.whats_inside !== undefined) {
+      updates.push('whats_inside = ?');
+      values.push(Array.isArray(input.whats_inside) && input.whats_inside.length > 0 ? JSON.stringify(input.whats_inside) : null);
     }
 
     if (input.specifications !== undefined) {

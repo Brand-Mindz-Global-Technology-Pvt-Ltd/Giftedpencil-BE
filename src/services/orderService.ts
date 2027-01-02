@@ -5,6 +5,7 @@ import { CartRepository, CartIdentity } from '../repositories/cartRepository';
 import { AddressRepository } from '../repositories/addressRepository';
 import { OrderRepository } from '../repositories/orderRepository';
 import { CouponService } from './couponService';
+import { OrderNotificationService } from './orderNotificationService';
 import { Order, OrderItem, DeliveryAddressSnapshot } from '../types';
 import { OrderValidator } from '../validators/orderValidator';
 import { ONLINE_SHIPPING_FEE } from '../config/shipping';
@@ -135,6 +136,10 @@ export class OrderService {
       },
       [orderItem]
     );
+
+    if (String(savedOrder.payment_method || '').trim().toUpperCase() === 'COD') {
+      void OrderNotificationService.notifyNewOrder(savedOrder).catch(() => {});
+    }
 
     return {
       success: true,
@@ -363,6 +368,10 @@ export class OrderService {
       prepared.orderData,
       prepared.items
     );
+
+    if (String(savedOrder.payment_method || '').trim().toUpperCase() === 'COD') {
+      void OrderNotificationService.notifyNewOrder(savedOrder).catch(() => {});
+    }
 
     return {
       success: true,
