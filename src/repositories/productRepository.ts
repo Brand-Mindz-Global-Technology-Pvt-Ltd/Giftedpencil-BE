@@ -1,6 +1,46 @@
 import pool from '../config/db';
-import { Product, AdminProductInput, AdminProductUpdateInput, AdminProductQueryParams } from '../types';
+import { Product, ProductDetailItem, AdminProductInput, AdminProductUpdateInput, AdminProductQueryParams } from '../types';
 import { ProductQueryParams, PaginatedProductsResult } from '../services/productService';
+
+export function normalizeProductDetails(raw: unknown): ProductDetailItem[] {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
+    if (!trimmed) return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(parsed)) {
+    return parsed
+      .map((item) => ({
+        label: item && typeof item === 'object' ? String((item as any).label ?? '').trim() : '',
+        value: item && typeof item === 'object' ? String((item as any).value ?? '').trim() : ''
+      }))
+      .filter((item) => item.label.length > 0 && item.value.length > 0);
+  }
+  if (parsed && typeof parsed === 'object') {
+    return Object.entries(parsed as Record<string, unknown>)
+      .map(([k, v]) => ({
+        label: String(k).trim(),
+        value: String(v ?? '').trim()
+      }))
+      .filter((item) => item.label.length > 0 && item.value.length > 0);
+  }
+  return [];
+}
+
+function toSpecificationsRecord(details: ProductDetailItem[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const item of details) {
+    if (item.label && item.value) {
+      out[item.label] = item.value;
+    }
+  }
+  return out;
+}
 
 export function mapProductRow(row: any): Product {
   let images: string[] = [];
@@ -27,14 +67,8 @@ export function mapProductRow(row: any): Product {
     whatsInside = [];
   }
 
-  let specifications: Record<string, string> = {};
-  try {
-    specifications = typeof row.specifications === 'string' 
-      ? JSON.parse(row.specifications) 
-      : (row.specifications && typeof row.specifications === 'object' ? row.specifications : {});
-  } catch {
-    specifications = {};
-  }
+  const productDetails = normalizeProductDetails(row.specifications);
+  const specifications = toSpecificationsRecord(productDetails);
 
   const stock = Number(row.stock_quantity ?? row.stock ?? 0);
 
@@ -56,6 +90,7 @@ export function mapProductRow(row: any): Product {
     features,
     whats_inside: whatsInside,
     specifications,
+    product_details: productDetails,
     is_active: Boolean(row.is_active),
     created_at: row.created_at instanceof Date 
       ? row.created_at.toISOString() 
@@ -88,14 +123,8 @@ export function mapAdminProductRow(row: any): any {
     whatsInside = [];
   }
 
-  let specifications: Record<string, string> = {};
-  try {
-    specifications = typeof row.specifications === 'string' 
-      ? JSON.parse(row.specifications) 
-      : (row.specifications && typeof row.specifications === 'object' ? row.specifications : {});
-  } catch {
-    specifications = {};
-  }
+  const productDetails = normalizeProductDetails(row.specifications);
+  const specifications = toSpecificationsRecord(productDetails);
 
   const stock = Number(row.stock_quantity ?? row.stock ?? 0);
   const idNum = Number(row.id);
@@ -127,6 +156,7 @@ export function mapAdminProductRow(row: any): any {
     features,
     whats_inside: whatsInside,
     specifications,
+    product_details: productDetails,
     is_active: Boolean(row.is_active),
     created_at: row.created_at instanceof Date 
       ? row.created_at.toISOString() 
@@ -520,10 +550,11 @@ export class ProductRepository {
       imagesArr = [mainImage];
     }
 
-    // Format features, whats_inside & specifications
+    // Format features, whats_inside & product_details (stored in specifications JSON column)
     const featuresJson = input.features && input.features.length > 0 ? JSON.stringify(input.features) : null;
     const whatsInsideJson = input.whats_inside && input.whats_inside.length > 0 ? JSON.stringify(input.whats_inside) : null;
-    const specificationsJson = input.specifications && Object.keys(input.specifications).length > 0 ? JSON.stringify(input.specifications) : null;
+    const normalizedDetails = normalizeProductDetails(input.product_details ?? input.specifications);
+    const specificationsJson = normalizedDetails.length > 0 ? JSON.stringify(normalizedDetails) : null;
     const imagesJson = imagesArr.length > 0 ? JSON.stringify(imagesArr) : null;
 
     const price = Number(input.price);
@@ -663,9 +694,12 @@ export class ProductRepository {
       values.push(Array.isArray(input.whats_inside) && input.whats_inside.length > 0 ? JSON.stringify(input.whats_inside) : null);
     }
 
-    if (input.specifications !== undefined) {
+    if (input.product_details !== undefined || input.specifications !== undefined) {
+      const normalizedDetails = normalizeProductDetails(
+        input.product_details !== undefined ? input.product_details : input.specifications
+      );
       updates.push('specifications = ?');
-      values.push(input.specifications ? JSON.stringify(input.specifications) : null);
+      values.push(normalizedDetails.length > 0 ? JSON.stringify(normalizedDetails) : null);
     }
 
     if (input.is_active !== undefined) {

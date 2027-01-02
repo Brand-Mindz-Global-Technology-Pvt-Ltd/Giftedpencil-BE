@@ -2,6 +2,11 @@
  * Common Domain Interfaces for The Gifted Pencil Backend
  */
 
+export interface ProductDetailItem {
+  label: string;
+  value: string;
+}
+
 export interface Product {
   id: number;
   slug: string;
@@ -19,7 +24,8 @@ export interface Product {
   category: string;
   features?: string[];
   whats_inside?: string[];
-  specifications?: Record<string, string>;
+  specifications?: Record<string, string> | ProductDetailItem[];
+  product_details?: ProductDetailItem[];
   is_active: boolean;
   created_at: string;
 }
@@ -43,7 +49,8 @@ export interface AdminProductInput {
   subCategory?: string;
   features?: string[];
   whats_inside?: string[];
-  specifications?: Record<string, string>;
+  specifications?: Record<string, string> | ProductDetailItem[];
+  product_details?: ProductDetailItem[];
   is_active?: boolean;
 }
 

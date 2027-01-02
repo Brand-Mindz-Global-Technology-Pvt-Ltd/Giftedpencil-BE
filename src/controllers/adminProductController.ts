@@ -1,6 +1,52 @@
 import { Request, Response } from 'express';
 import { ProductService } from '../services/productService';
-import { AdminProductInput, AdminProductUpdateInput, AdminProductQueryParams } from '../types';
+import { AdminProductInput, AdminProductUpdateInput, AdminProductQueryParams, ProductDetailItem } from '../types';
+
+function parseAndValidateProductDetails(raw: unknown): ProductDetailItem[] {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
+    if (!trimmed) return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('Invalid Product Details JSON format');
+    }
+  }
+  if (Array.isArray(parsed)) {
+    if (parsed.length > 50) {
+      throw new Error('A maximum of 50 Product Details rows is allowed');
+    }
+    const result: ProductDetailItem[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') {
+        throw new Error('Each Product Details row must be an object with label and value');
+      }
+      const label = String((item as any).label ?? '').trim();
+      const value = String((item as any).value ?? '').trim();
+      if (!label && !value) continue;
+      if (!label || !value) {
+        throw new Error('Each Product Details row must include both a label and a value');
+      }
+      result.push({ label: label.slice(0, 120), value: value.slice(0, 500) });
+    }
+    return result;
+  }
+  if (parsed && typeof parsed === 'object') {
+    const result: ProductDetailItem[] = [];
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const label = String(k).trim();
+      const value = String(v ?? '').trim();
+      if (!label && !value) continue;
+      if (!label || !value) {
+        throw new Error('Each Product Details entry must include both a label and a value');
+      }
+      result.push({ label: label.slice(0, 120), value: value.slice(0, 500) });
+    }
+    return result;
+  }
+  return [];
+}
 
 export class AdminProductController {
   /**
@@ -124,9 +170,11 @@ export class AdminProductController {
         whatsInside = typeof body.whats_inside === 'string' ? JSON.parse(body.whats_inside) : body.whats_inside;
       }
 
-      let specifications: Record<string, string> = {};
-      if (body.specifications) {
-        specifications = typeof body.specifications === 'string' ? JSON.parse(body.specifications) : body.specifications;
+      let productDetails: ProductDetailItem[] = [];
+      if (body.product_details !== undefined || body.specifications !== undefined) {
+        productDetails = parseAndValidateProductDetails(
+          body.product_details !== undefined ? body.product_details : body.specifications
+        );
       }
 
       const input: AdminProductInput = {
@@ -150,7 +198,7 @@ export class AdminProductController {
         subCategory: body.subCategory || undefined,
         features: Array.isArray(features) ? features.map(f => String(f).trim()).filter(Boolean) : [],
         whats_inside: Array.isArray(whatsInside) ? whatsInside.map(w => String(w).trim()).filter(Boolean) : [],
-        specifications: typeof specifications === 'object' ? specifications : undefined,
+        product_details: productDetails,
         is_active: body.is_active !== undefined ? Boolean(body.is_active) : true
       };
 
@@ -267,6 +315,13 @@ export class AdminProductController {
           : [];
       }
 
+      let productDetailsVal: ProductDetailItem[] | undefined = undefined;
+      if (body.product_details !== undefined || body.specifications !== undefined) {
+        productDetailsVal = parseAndValidateProductDetails(
+          body.product_details !== undefined ? body.product_details : body.specifications
+        );
+      }
+
       const shortDescriptionVal =
         body.short_description !== undefined
           ? (body.short_description && String(body.short_description).trim() ? String(body.short_description).trim() : null)
@@ -288,6 +343,7 @@ export class AdminProductController {
         images,
         features: featuresVal,
         whats_inside: whatsInsideVal,
+        product_details: productDetailsVal,
         category: body.category,
         category_id: body.category_id !== undefined ? (body.category_id ? Number(body.category_id) : null) : undefined,
         subCategory: body.subCategory,

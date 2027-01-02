@@ -107,6 +107,42 @@ async function runProductContentTests() {
     assert.equal(updated.short_description, '');
     assert.deepEqual(updated.whats_inside, ['Updated Pen', 'Sticker Sheet']);
 
+    // 4. Structured product_details ({ label, value }[]) & legacy specifications Record compatibility
+    const structuredSpecs = [
+      { label: 'Size', value: 'A5' },
+      { label: 'Pages', value: '160 pages' },
+      { label: 'Paper Quality', value: '100 GSM' }
+    ];
+    const mappedStructured = mapProductRow({
+      ...legacyRow,
+      specifications: JSON.stringify(structuredSpecs)
+    });
+    assert.deepEqual(mappedStructured.product_details, structuredSpecs);
+
+    const mappedLegacyRecord = mapProductRow({
+      ...legacyRow,
+      specifications: JSON.stringify({ Binding: 'Hardcover', Material: 'Premium paper' })
+    });
+    assert.deepEqual(mappedLegacyRecord.product_details, [
+      { label: 'Binding', value: 'Hardcover' },
+      { label: 'Material', value: 'Premium paper' }
+    ]);
+
+    await ProductRepository.createProduct({
+      name: 'Spec Journal',
+      slug: 'spec-journal',
+      description: 'Desc',
+      price: 499,
+      stock_quantity: 5,
+      product_details: [
+        { label: 'Size', value: 'A5' },
+        { label: '   ', value: '' },
+        { label: 'Pages', value: '160 pages' }
+      ]
+    });
+    const specInsert = capturedQueries.filter((q) => q.sql.startsWith('INSERT INTO products')).pop();
+    assert.ok(specInsert?.params.includes(JSON.stringify([{ label: 'Size', value: 'A5' }, { label: 'Pages', value: '160 pages' }])));
+
     console.log('ALL PRODUCT CONTENT FIELD TESTS PASSED!');
   } finally {
     (pool as any).query = originalQuery;
